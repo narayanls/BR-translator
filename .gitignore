@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# BR-translator: gerado pelo empacotamento (PKGBUILD); no repositório o app
+# roda como "código-fonte" e não deve tentar se atualizar sozinho.
+usr/share/br-translator/version.txt

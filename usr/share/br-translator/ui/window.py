@@ -1,0 +1,682 @@
+# -*- coding: utf-8 -*-
+"""Janela principal do BR-translator."""
+
+import threading
+import traceback
+from datetime import datetime
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+import core  # noqa: E402
+
+from core import updater  # noqa: E402
+
+from .preferences import PreferencesDialog  # noqa: E402
+from .model_updates import ModelUpdateManager  # noqa: E402
+from .updates import UpdateManager  # noqa: E402
+from .utils import (  # noqa: E402
+    INVALID_POS,
+    SWAP_ICON,
+    buffer_text,
+    icon_button,
+    make_dropdown,
+    show_message,
+)
+
+SHORTCUTS = [
+    ("Ctrl + Enter", "Traduzir"),
+    ("Esc", "Cancelar a tradução em andamento"),
+    ("Ctrl + Shift + S", "Inverter idiomas e textos"),
+    ("Ctrl + Shift + C", "Copiar a tradução"),
+    ("Ctrl + L", "Limpar os textos"),
+    ("Ctrl + H", "Abrir o histórico"),
+    ("Ctrl + ,", "Preferências"),
+    ("Ctrl + Q", "Sair"),
+]
+
+
+class TranslatorWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application):
+        super().__init__(application=app, title=core.APP_NAME)
+        self.app = app
+        self.config = app.config
+        self.history = app.history
+        self.set_default_size(int(self.config["window_width"]), int(self.config["window_height"]))
+        self.set_size_request(420, 420)
+
+        self._request_id = 0
+        self._busy = False
+        self._auto_source = 0
+        self._suppress = False
+        self._last_result = None
+        self._actions = {}
+
+        self.src_codes = [core.AUTO] + [c for c, _n, _p in core.LANGUAGES]
+        self.tgt_codes = [c for c, _n, _p in core.LANGUAGES]
+
+        self.updates = UpdateManager(self)
+        self.models = ModelUpdateManager(self)
+
+        self._build_ui()
+        self._setup_actions()
+        self.sync_from_config()
+        self.connect("close-request", self._on_close_request)
+        self.src_view.grab_focus()
+
+        # Verifica atualizações alguns segundos depois de abrir, sem atrasar a janela.
+        GLib.timeout_add_seconds(3, lambda: (self.updates.auto_check(), GLib.SOURCE_REMOVE)[1])
+        # Lista de modelos: atualiza sozinha na primeira abertura do dia.
+        GLib.timeout_add_seconds(2, lambda: (self.models.auto_refresh(), GLib.SOURCE_REMOVE)[1])
+
+    # -- construção ---------------------------------------------------------
+    def _build_ui(self):
+        header = Adw.HeaderBar()
+        self.window_title = Adw.WindowTitle(title=core.APP_NAME)
+        header.set_title_widget(self.window_title)
+
+        self.provider_dd = make_dropdown([core.PROVIDERS[p].name for p in core.PROVIDER_IDS],
+                                         "Provedor de IA")
+        self.provider_dd.connect("notify::selected", self._on_provider_changed)
+        header.pack_start(self.provider_dd)
+
+        menu = Gio.Menu()
+        menu.append("Preferências", "win.preferences")
+        menu.append("Atalhos de teclado", "win.shortcuts")
+        menu.append("Verificar atualizações", "win.check-updates")
+        menu.append(f"Sobre o {core.APP_NAME}", "win.about")
+        menu_btn = Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu,
+                                  tooltip_text="Menu principal")
+        if hasattr(menu_btn, "set_primary"):
+            menu_btn.set_primary(True)
+        header.pack_end(menu_btn)
+
+        self.history_popover = Gtk.Popover()
+        self.history_popover.connect("show", self._refresh_history)
+        self.history_btn = Gtk.MenuButton(icon_name="document-open-recent-symbolic",
+                                          tooltip_text="Histórico (Ctrl+H)",
+                                          popover=self.history_popover)
+        header.pack_end(self.history_btn)
+
+        # Barra de idiomas
+        langbar = Gtk.Box(spacing=6)
+        self.src_dd = make_dropdown([core.lang_name(c) for c in self.src_codes],
+                                    "Idioma de origem", searchable=True)
+        self.src_dd.set_hexpand(True)
+        self.src_dd.connect("notify::selected", self._on_lang_changed)
+
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        if theme.has_icon(SWAP_ICON):
+            self.swap_btn = icon_button(SWAP_ICON, "Inverter idiomas (Ctrl+Shift+S)", flat=False)
+        else:
+            self.swap_btn = Gtk.Button(label="⇄", tooltip_text="Inverter idiomas (Ctrl+Shift+S)")
+        self.swap_btn.set_action_name("win.swap")
+
+        self.tgt_dd = make_dropdown([core.lang_name(c) for c in self.tgt_codes],
+                                    "Idioma de destino", searchable=True)
+        self.tgt_dd.set_hexpand(True)
+        self.tgt_dd.connect("notify::selected", self._on_lang_changed)
+
+        self.tone_dd = make_dropdown([t[1] for t in core.TONES], "Tom da tradução")
+        self.tone_dd.connect("notify::selected", self._on_tone_changed)
+
+        langbar.append(self.src_dd)
+        langbar.append(self.swap_btn)
+        langbar.append(self.tgt_dd)
+        langbar.append(self.tone_dd)
+
+        # Painéis de texto
+        self.panes = Gtk.Box(spacing=12, homogeneous=True, vexpand=True)
+
+        src_pane, self.src_view, self.src_placeholder = self._make_text_pane(
+            "Digite ou cole o texto aqui…")
+        src_bar = Gtk.Box(spacing=4)
+        src_bar.add_css_class("br-pane-toolbar")
+        self.count_label = Gtk.Label(xalign=0, hexpand=True)
+        self.count_label.add_css_class("dim-label")
+        self.count_label.add_css_class("br-status")
+        src_bar.append(self.count_label)
+        src_bar.append(icon_button("edit-paste-symbolic", "Colar", self._on_paste))
+        clear_btn = icon_button("edit-clear-all-symbolic", "Limpar (Ctrl+L)")
+        clear_btn.set_action_name("win.clear")
+        src_bar.append(clear_btn)
+        self.translate_btn = Gtk.Button(label="Traduzir", tooltip_text="Traduzir (Ctrl+Enter)",
+                                        valign=Gtk.Align.CENTER)
+        self.translate_btn.add_css_class("suggested-action")
+        self.translate_btn.connect("clicked", self._on_translate_clicked)
+        src_bar.append(self.translate_btn)
+        src_pane.append(src_bar)
+
+        tgt_pane, self.tgt_view, self.tgt_placeholder = self._make_text_pane(
+            "A tradução aparecerá aqui")
+        tgt_bar = Gtk.Box(spacing=6)
+        tgt_bar.add_css_class("br-pane-toolbar")
+        self.spinner = Gtk.Spinner(visible=False)
+        self.status_label = Gtk.Label(xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.status_label.add_css_class("dim-label")
+        self.status_label.add_css_class("br-status")
+        copy_btn = icon_button("edit-copy-symbolic", "Copiar tradução (Ctrl+Shift+C)")
+        copy_btn.set_action_name("win.copy-translation")
+        tgt_bar.append(self.spinner)
+        tgt_bar.append(self.status_label)
+        tgt_bar.append(copy_btn)
+        tgt_pane.append(tgt_bar)
+
+        self.panes.append(src_pane)
+        self.panes.append(tgt_pane)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                       margin_top=6, margin_bottom=12, margin_start=12, margin_end=12)
+        body.append(langbar)
+        body.append(self.panes)
+
+        # Faixa "nova versão disponível" (aparece só quando há atualização).
+        self.update_banner = None
+        if hasattr(Adw, "Banner"):  # libadwaita >= 1.3
+            self.update_banner = Adw.Banner(button_label="Ver novidades", revealed=False)
+            self.update_banner.connect("button-clicked",
+                                       lambda *_: self.updates.show_release_dialog())
+
+        self.toasts = Adw.ToastOverlay(child=body)
+        if hasattr(Adw, "ToolbarView"):  # libadwaita >= 1.4
+            view = Adw.ToolbarView(content=self.toasts)
+            view.add_top_bar(header)
+            if self.update_banner:
+                view.add_top_bar(self.update_banner)
+        else:
+            view = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            view.append(header)
+            if self.update_banner:
+                view.append(self.update_banner)
+            view.append(self.toasts)
+        self.set_content(view)
+
+        # Em janelas estreitas os painéis ficam um embaixo do outro.
+        if hasattr(Adw, "Breakpoint"):
+            bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 720sp"))
+            bp.connect("apply", lambda *_: self._set_narrow(True))
+            bp.connect("unapply", lambda *_: self._set_narrow(False))
+            self.add_breakpoint(bp)
+
+        src_buf = self.src_view.get_buffer()
+        src_buf.connect("changed", self._on_source_changed)
+        self.tgt_view.get_buffer().connect(
+            "changed", lambda b: self.tgt_placeholder.set_visible(b.get_char_count() == 0))
+        self._on_source_changed(src_buf)
+
+    def _set_narrow(self, narrow):
+        """Layout compacto: painéis empilhados e o seletor de tom escondido
+        (o tom continua disponível nas Preferências)."""
+        self.panes.set_orientation(Gtk.Orientation.VERTICAL if narrow
+                                   else Gtk.Orientation.HORIZONTAL)
+        self.tone_dd.set_visible(not narrow)
+
+    def _make_text_pane(self, placeholder):
+        pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        pane.add_css_class("card")
+        view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False,
+                            left_margin=14, right_margin=14, top_margin=12, bottom_margin=12)
+        view.add_css_class("br-text")
+        scrolled = Gtk.ScrolledWindow(child=view, vexpand=True, hexpand=True)
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        label = Gtk.Label(label=placeholder, xalign=0, halign=Gtk.Align.START,
+                          valign=Gtk.Align.START, margin_start=16, margin_top=12,
+                          can_target=False)
+        label.add_css_class("br-placeholder")
+        overlay = Gtk.Overlay(child=scrolled, vexpand=True)
+        overlay.add_overlay(label)
+        pane.append(overlay)
+        return pane, view, label
+
+    def _setup_actions(self):
+        def add(name, callback, accels=None):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda *_: callback())
+            self.add_action(action)
+            self._actions[name] = action
+            if accels:
+                self.app.set_accels_for_action(f"win.{name}", accels)
+
+        add("translate", self.start_translation, ["<Control>Return", "<Control>KP_Enter"])
+        add("cancel", self.cancel_translation, ["Escape"])
+        add("swap", self.swap_languages, ["<Control><Shift>s"])
+        add("copy-translation", self.copy_translation, ["<Control><Shift>c"])
+        add("clear", self.clear_texts, ["<Control>l"])
+        add("history", self.history_btn.popup, ["<Control>h"])
+        add("preferences", self.show_preferences, ["<Control>comma"])
+        add("shortcuts", self.show_shortcuts)
+        add("about", self.show_about)
+        add("check-updates", lambda: self.updates.check(manual=True))
+        add("show-update", self.updates.show_release_dialog)
+        self._actions["cancel"].set_enabled(False)
+
+    # -- sincronização com a configuração -----------------------------------
+    def sync_from_config(self):
+        cfg = self.config
+        self._suppress = True
+        try:
+            self.provider_dd.set_selected(core.PROVIDER_IDS.index(cfg["provider"]))
+            src = cfg.get("source_lang", core.AUTO)
+            tgt = cfg.get("target_lang", "pt-BR")
+            self.src_dd.set_selected(self.src_codes.index(src) if src in self.src_codes else 0)
+            self.tgt_dd.set_selected(self.tgt_codes.index(tgt) if tgt in self.tgt_codes else 0)
+            self.tone_dd.set_selected(core.TONE_IDS.index(cfg["tone"]))
+        finally:
+            self._suppress = False
+        self._update_subtitle()
+
+    def _update_subtitle(self):
+        pid = self.config["provider"]
+        self.window_title.set_subtitle(f"{core.PROVIDERS[pid].name} · {self.config.model(pid)}")
+
+    def set_languages(self, source=None, target=None):
+        if source in self.src_codes:
+            self.src_dd.set_selected(self.src_codes.index(source))
+        if target in self.tgt_codes:
+            self.tgt_dd.set_selected(self.tgt_codes.index(target))
+
+    # -- eventos ------------------------------------------------------------
+    def _on_provider_changed(self, dd, _pspec):
+        idx = dd.get_selected()
+        if idx == INVALID_POS or self._suppress:
+            return
+        self.config["provider"] = core.PROVIDER_IDS[idx]
+        self.config.save()
+        self._update_subtitle()
+        self._maybe_auto(300)
+
+    def _on_lang_changed(self, _dd, _pspec):
+        if self._suppress:
+            return
+        s, t = self.src_dd.get_selected(), self.tgt_dd.get_selected()
+        if s == INVALID_POS or t == INVALID_POS:
+            return
+        self.config["source_lang"] = self.src_codes[s]
+        self.config["target_lang"] = self.tgt_codes[t]
+        self.config.save()
+        self._maybe_auto(300)
+
+    def _on_tone_changed(self, dd, _pspec):
+        idx = dd.get_selected()
+        if idx == INVALID_POS or self._suppress:
+            return
+        self.config["tone"] = core.TONE_IDS[idx]
+        self.config.save()
+        self._maybe_auto(300)
+
+    def _on_source_changed(self, buf):
+        n = buf.get_char_count()
+        self.src_placeholder.set_visible(n == 0)
+        self.count_label.set_text("1 caractere" if n == 1 else f"{n:,} caracteres".replace(",", "."))
+        if not self._suppress:
+            self._maybe_auto()
+
+    def _maybe_auto(self, delay=None):
+        if not self.config.get("auto_translate") or self._suppress:
+            return
+        if self._auto_source:
+            GLib.source_remove(self._auto_source)
+        delay = delay or int(self.config.get("auto_delay_ms", 1200))
+        self._auto_source = GLib.timeout_add(delay, self._on_auto_timeout)
+
+    def _on_auto_timeout(self):
+        self._auto_source = 0
+        if buffer_text(self.src_view.get_buffer()).strip():
+            self.start_translation(quiet=True)
+        return GLib.SOURCE_REMOVE
+
+    def _on_translate_clicked(self, _btn):
+        if self._busy:
+            self.cancel_translation()
+        else:
+            self.start_translation()
+
+    def _on_paste(self, _btn):
+        clipboard = self.get_clipboard()
+
+        def done(cb, res):
+            try:
+                text = cb.read_text_finish(res)
+            except GLib.Error:
+                text = None
+            if not text:
+                self.toast("A área de transferência não contém texto")
+                return
+            buf = self.src_view.get_buffer()
+            buf.delete_selection(True, True)
+            buf.insert_at_cursor(text)
+            self.src_view.grab_focus()
+
+        clipboard.read_text_async(None, done)
+
+    def save_state(self):
+        """Guarda o tamanho da janela e a configuração (ao fechar ou reiniciar)."""
+        if not self.is_maximized():
+            w, h = self.get_default_size()
+            if w > 0 and h > 0:
+                self.config["window_width"], self.config["window_height"] = w, h
+        self.config.save()
+
+    def _on_close_request(self, _win):
+        self._request_id += 1  # descarta respostas pendentes
+        self.save_state()
+        return False
+
+    # -- tradução -----------------------------------------------------------
+    def start_translation(self, quiet=False):
+        text = buffer_text(self.src_view.get_buffer())
+        if not text.strip():
+            if not quiet:
+                self.toast("Digite um texto para traduzir")
+            return
+        cfg = self.config
+        pid = cfg["provider"]
+        if not cfg.api_key(pid):
+            self.toast(f"Configure a chave de API do {core.PROVIDERS[pid].name}",
+                       button=("Configurar", "win.preferences"))
+            return
+        if self._busy:
+            self._request_id += 1
+
+        req = core.request_from_config(text, cfg)
+        self._request_id += 1
+        rid = self._request_id
+        self._set_busy(True)
+        self._set_output("")
+        self.status_label.set_text(f"Traduzindo com {core.PROVIDERS[pid].name}…")
+        threading.Thread(target=self._worker, args=(rid, req, pid, cfg.model(pid)),
+                         daemon=True).start()
+
+    def _worker(self, rid, req, pid, model):
+        def on_text(chunk, _parser):
+            GLib.idle_add(self._on_chunk, rid, chunk)
+
+        try:
+            result = core.translate(req, self.config, pid, model, on_text=on_text,
+                                    is_cancelled=lambda: rid != self._request_id)
+        except core.Cancelled:
+            return
+        except core.ApiError as exc:
+            GLib.idle_add(self._on_error, rid, str(exc))
+            return
+        except Exception as exc:  # nunca deixar a interface travada
+            traceback.print_exc()
+            GLib.idle_add(self._on_error, rid, f"Erro inesperado: {exc}")
+            return
+        GLib.idle_add(self._on_done, rid, req, result)
+
+    def _on_chunk(self, rid, chunk):
+        if rid == self._request_id:
+            buf = self.tgt_view.get_buffer()
+            buf.insert(buf.get_end_iter(), chunk)
+        return GLib.SOURCE_REMOVE
+
+    def _on_done(self, rid, req, result):
+        if rid != self._request_id:
+            return GLib.SOURCE_REMOVE
+        self._set_busy(False)
+        self._last_result = result
+        if not result.text:
+            self._set_output("")
+            self.status_label.set_text("O modelo devolveu uma resposta vazia")
+            return GLib.SOURCE_REMOVE
+        if buffer_text(self.tgt_view.get_buffer()) != result.text:
+            self._set_output(result.text)
+
+        parts = []
+        if req.source == core.AUTO and result.detected:
+            parts.append(f"{core.lang_name(result.detected)} (detectado)")
+        elif req.source != core.AUTO:
+            parts.append(core.lang_name(req.source))
+        arrow = " → ".join(parts + [core.lang_name(result.target_used)])
+        status = f"{arrow} · {result.elapsed:.1f}s"
+        if result.target_used != req.target:
+            status = f"Texto já estava em {core.lang_name(req.target)}: {status}"
+        self.status_label.set_text(status)
+        self.status_label.set_tooltip_text(
+            f"{status}\n{core.PROVIDERS[result.provider].name} · {result.model}")
+
+        if self.config.get("history_enabled", True):
+            self.history.add(provider=result.provider, model=result.model, source=req.source,
+                             detected=result.detected, target=result.target_used,
+                             text=req.text, translation=result.text)
+        return GLib.SOURCE_REMOVE
+
+    def _on_error(self, rid, message):
+        if rid != self._request_id:
+            return GLib.SOURCE_REMOVE
+        self._set_busy(False)
+        self.status_label.set_text("Falha na tradução")
+        self.status_label.set_tooltip_text(message)
+        if "chave" in message.lower():
+            self.toast(message, button=("Configurar", "win.preferences"), timeout=8)
+        else:
+            self.toast(message, timeout=8)
+        return GLib.SOURCE_REMOVE
+
+    def cancel_translation(self):
+        if not self._busy:
+            return
+        self._request_id += 1
+        self._set_busy(False)
+        self.status_label.set_text("Tradução cancelada")
+
+    def _set_busy(self, busy):
+        self._busy = busy
+        self.spinner.set_visible(busy)
+        if busy:
+            self.spinner.start()
+            self.translate_btn.set_label("Cancelar")
+            self.translate_btn.remove_css_class("suggested-action")
+            self.translate_btn.add_css_class("destructive-action")
+        else:
+            self.spinner.stop()
+            self.translate_btn.set_label("Traduzir")
+            self.translate_btn.remove_css_class("destructive-action")
+            self.translate_btn.add_css_class("suggested-action")
+        self._actions["cancel"].set_enabled(busy)
+
+    def _set_output(self, text):
+        self.tgt_view.get_buffer().set_text(text)
+
+    # -- ações --------------------------------------------------------------
+    def set_input_text(self, text, translate=False):
+        self._suppress = True
+        try:
+            self.src_view.get_buffer().set_text(text)
+        finally:
+            self._suppress = False
+        self._on_source_changed(self.src_view.get_buffer())
+        if translate:
+            self.start_translation()
+
+    def swap_languages(self):
+        cfg = self.config
+        src, tgt = cfg["source_lang"], cfg["target_lang"]
+        last = self._last_result
+        new_src = last.target_used if last and last.target_used in self.tgt_codes else tgt
+        if src == core.AUTO:
+            detected = last.detected if last else None
+            if detected in self.tgt_codes and detected != new_src:
+                new_tgt = detected
+            elif core.is_portuguese(new_src):
+                new_tgt = cfg.get("secondary_lang", "en")
+            else:
+                new_tgt = cfg.get("pt_variant", "pt-BR")
+        else:
+            new_tgt = src
+        if new_tgt == new_src:  # nunca deixar origem e destino iguais
+            new_tgt = (cfg.get("secondary_lang", "en") if core.is_portuguese(new_src)
+                       else cfg.get("pt_variant", "pt-BR"))
+
+        src_text = buffer_text(self.src_view.get_buffer())
+        out_text = buffer_text(self.tgt_view.get_buffer())
+        self.cancel_translation()
+        self._suppress = True
+        try:
+            self.set_languages(new_src, new_tgt)
+            if out_text.strip():
+                self.src_view.get_buffer().set_text(out_text)
+                self._set_output(src_text)
+        finally:
+            self._suppress = False
+        cfg["source_lang"], cfg["target_lang"] = self.src_codes[self.src_dd.get_selected()], \
+            self.tgt_codes[self.tgt_dd.get_selected()]
+        cfg.save()
+        self._last_result = None
+        self.status_label.set_text("")
+        self._on_source_changed(self.src_view.get_buffer())
+
+    def copy_translation(self):
+        text = buffer_text(self.tgt_view.get_buffer()).strip()
+        if not text:
+            self.toast("Não há tradução para copiar")
+            return
+        self.get_clipboard().set(text)
+        self.toast("Tradução copiada")
+
+    def clear_texts(self):
+        self.cancel_translation()
+        self._suppress = True
+        try:
+            self.src_view.get_buffer().set_text("")
+            self._set_output("")
+        finally:
+            self._suppress = False
+        self._on_source_changed(self.src_view.get_buffer())
+        self.status_label.set_text("")
+        self._last_result = None
+        self.src_view.grab_focus()
+
+    # -- atualizações ---------------------------------------------------------
+    def show_update_banner(self, version):
+        if self.update_banner:
+            self.update_banner.set_title(f"A versão {version} do {core.APP_NAME} está disponível")
+            self.update_banner.set_revealed(True)
+        else:
+            self.toast(f"Nova versão {version} disponível",
+                       button=("Ver novidades", "win.show-update"), timeout=10)
+
+    def hide_update_banner(self):
+        if self.update_banner:
+            self.update_banner.set_revealed(False)
+
+    def clear_history(self):
+        self.history.clear()
+        self.toast("Histórico apagado")
+
+    def toast(self, title, button=None, timeout=3, on_click=None):
+        """Mostra um aviso. button=(rótulo, ação) ou on_click=(rótulo, função)."""
+        toast = Adw.Toast(title=GLib.markup_escape_text(title), timeout=timeout)
+        if button:
+            toast.set_button_label(button[0])
+            toast.set_action_name(button[1])
+        elif on_click:
+            toast.set_button_label(on_click[0])
+            toast.connect("button-clicked", lambda t: (t.dismiss(), on_click[1]()))
+        self.toasts.add_toast(toast)
+        return toast
+
+    def show_preferences(self):
+        PreferencesDialog(self).present_for(self)
+
+    def show_shortcuts(self):
+        body = "\n".join(f"<b>{GLib.markup_escape_text(k)}</b>   {GLib.markup_escape_text(v)}"
+                         for k, v in SHORTCUTS)
+        show_message(self, "Atalhos de teclado", body, markup=True)
+
+    def show_about(self):
+        kwargs = dict(
+            application_name=core.APP_NAME,
+            application_icon=core.APP_ID,
+            version=updater.current_version(),
+            developer_name="Narayan Lima da Silva",
+            license_type=Gtk.License.GPL_3_0,
+            website=core.REPO_URL,
+            issue_url=f"{core.REPO_URL}/issues",
+            comments="Tradutor com inteligência artificial focado no português: "
+                     "traduz de qualquer idioma para o português e do português para "
+                     "outros idiomas, usando OpenRouter ou Maritaca AI.",
+        )
+        if hasattr(Adw, "AboutDialog"):
+            Adw.AboutDialog(**kwargs).present(self)
+        else:
+            Adw.AboutWindow(transient_for=self, **kwargs).present()
+
+    # -- histórico ----------------------------------------------------------
+    def _refresh_history(self, _popover=None):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                      margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
+        head = Gtk.Box(spacing=6)
+        title = Gtk.Label(label="Histórico", xalign=0, hexpand=True)
+        title.add_css_class("heading")
+        head.append(title)
+        items = self.history.items
+        if items:
+            trash = icon_button("user-trash-symbolic", "Apagar histórico")
+            trash.connect("clicked", lambda _b: (self.clear_history(), self._refresh_history()))
+            head.append(trash)
+        box.append(head)
+
+        if not self.config.get("history_enabled", True) and not items:
+            msg = "O histórico está desativado nas Preferências."
+        elif not items:
+            msg = "Nenhuma tradução ainda."
+        else:
+            msg = None
+        if msg:
+            label = Gtk.Label(label=msg, margin_top=24, margin_bottom=24,
+                              margin_start=24, margin_end=24)
+            label.add_css_class("dim-label")
+            box.append(label)
+        else:
+            listbox = Gtk.ListBox(activate_on_single_click=True)
+            listbox.add_css_class("navigation-sidebar")
+            for item in items[:100]:
+                listbox.append(self._history_row(item))
+            listbox.connect("row-activated", self._on_history_activated)
+            scrolled = Gtk.ScrolledWindow(child=listbox, min_content_width=380,
+                                          max_content_height=440, propagate_natural_height=True)
+            scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            box.append(scrolled)
+        self.history_popover.set_child(box)
+
+    def _history_row(self, item):
+        row = Gtk.ListBoxRow()
+        row.item = item
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2,
+                       margin_top=4, margin_bottom=4)
+        src = item.get("detected") or item.get("source")
+        when = datetime.fromtimestamp(item.get("ts", 0)).strftime("%d/%m %H:%M")
+        meta = Gtk.Label(label=f"{core.lang_name(src)} → {core.lang_name(item.get('target'))} · {when}",
+                         xalign=0)
+        meta.add_css_class("dim-label")
+        meta.add_css_class("br-history-meta")
+        text = Gtk.Label(label=" ".join(item.get("text", "").split()), xalign=0,
+                         ellipsize=Pango.EllipsizeMode.END, max_width_chars=48)
+        trans = Gtk.Label(label=" ".join(item.get("translation", "").split()), xalign=0,
+                          ellipsize=Pango.EllipsizeMode.END, max_width_chars=48)
+        trans.add_css_class("dim-label")
+        for w in (meta, text, trans):
+            vbox.append(w)
+        row.set_child(vbox)
+        return row
+
+    def _on_history_activated(self, _lb, row):
+        item = row.item
+        self.cancel_translation()
+        self._suppress = True
+        try:
+            self.set_languages(item.get("source"), item.get("target"))
+            self.src_view.get_buffer().set_text(item.get("text", ""))
+            self._set_output(item.get("translation", ""))
+        finally:
+            self._suppress = False
+        self._on_lang_changed(None, None)
+        self._on_source_changed(self.src_view.get_buffer())
+        self.status_label.set_text("Restaurado do histórico")
+        self._last_result = None
+        self.history_popover.popdown()

@@ -1,12 +1,20 @@
 # Maintainer: Narayan Lima da Silva <narayan.song@gmail.com>
 
-pkgname=
-pkgdesc=""
-# Uncomment and edit the following lines as needed
-depends=('')
+pkgname=br-translator
+pkgdesc="Tradutor com IA (OpenRouter e Maritaca AI) para o português e do português para outros idiomas"
+depends=(
+    'python'
+    'python-gobject'
+    'gtk4'
+    'libadwaita'
+)
 #makedepends=('')
-#optdepends=(
-    
+optdepends=(
+    'polkit: instalar atualizações com a janela de senha do sistema (pkexec)'
+    'wl-clipboard: traduzir o texto selecionado no Wayland'
+    'xclip: traduzir o texto selecionado no X11'
+    'xsel: alternativa ao xclip no X11'
+    'libnotify: avisos quando o lançador falha fora do terminal'
 )
 #conflicts=('')
 #provides=('')
@@ -14,7 +22,7 @@ depends=('')
 pkgver=$(date +%y.%m.%d)
 pkgrel=$(date +%H%M)
 arch=('any')
-license=('MIT')
+license=('GPL-3.0-or-later')
 url="https://github.com/narayanls/${pkgname}"
 source=("git+${url}.git")
 md5sums=('SKIP')
@@ -28,20 +36,18 @@ fi
 
 prepare() {
     cd "${srcdir}/${pkgname}"
-    # Add any preparation steps here, if needed
-    # For example: patch -p1 < "${srcdir}/patch-file.patch"
 }
 
 build() {
     cd "${srcdir}/${pkgname}"
-    # Add build steps here, if needed
-    # For example: make
+    # Pré-compila os módulos Python (opcional, acelera a primeira execução)
+    python -m compileall -q usr/share/br-translator || true
 }
 
 check() {
     cd "${srcdir}/${pkgname}"
-    # Add check/test steps here, if needed
-    # For example: make check
+    python -m compileall -q -f usr/share/br-translator >/dev/null
+    bash -n usr/bin/br-translator
 }
 
 package() {
@@ -61,6 +67,17 @@ package() {
             cp -a "${srcdir}/${dir}" "${pkgdir}/"
         fi
     done
+
+    # Versão do pacote, lida pelo verificador de atualizações (core/updater.py).
+    # Precisa bater com o nome do asset publicado na release do GitHub:
+    #   br-translator-<pkgver>-<pkgrel>-any.pkg.tar.zst  ->  <pkgver>-<pkgrel>
+    echo "${pkgver}-${pkgrel}" > "${pkgdir}/usr/share/br-translator/version.txt"
+
+    # Permissões corretas mesmo se o git não preservar o bit de execução
+    chmod 755 "${pkgdir}/usr/bin/br-translator"
+    find "${pkgdir}/usr/share/br-translator" -type f -exec chmod 644 {} +
+    find "${pkgdir}/usr/share/br-translator" -type d -exec chmod 755 {} +
+    chmod 644 "${pkgdir}/usr/share/applications/io.github.narayanls.br-translator.desktop"
 
     # Install license file if present
     if [ -f "LICENSE" ]; then

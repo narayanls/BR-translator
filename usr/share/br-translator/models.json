@@ -1,0 +1,32 @@
+{
+  "schema": 1,
+  "updated": "2026-12-02",
+  "providers": {
+    "maritaca": {
+      "default": "S5",
+      "recommended": [
+        "S5",
+        "S5-nano",
+        "sabia-4",
+        "sabiazinho-4",
+        "sabia-4-thinking"
+      ],
+      "replacements": {
+        "S5-free": "S5",
+        "sabia-2-medium": "sabiazinho-4",
+        "sabia-2-small": "sabiazinho-4",
+        "sabia-3-2024-07-15": "sabiazinho-4",
+        "sabia-3-2024-09-09": "sabiazinho-4",
+        "sabiazinho-3-2024-11-13": "sabiazinho-4"
+      }
+    },
+    "openrouter": {
+      "default": "~google/gemini-flash-latest",
+      "recommended": [
+        "~google/gemini-flash-latest",
+        "openrouter/auto"
+      ],
+      "replacements": {}
+    }
+  }
+}

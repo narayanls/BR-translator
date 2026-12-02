@@ -1,1 +1,145 @@
-#import os
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+BR-translator — tradutor com IA focado no português.
+
+Ponto de entrada: só cuida da abertura do app (linha de comando, instância
+única, ícones, CSS e criação da janela). A interface fica em ui/ e a lógica
+de tradução em core/.
+
+Uso:
+    br-translator                      abre a janela
+    br-translator --text "Hello"       abre a janela já traduzindo o texto
+    br-translator --cli -t en "Olá"    traduz no terminal (não precisa de GTK)
+
+Licença: GPL-3.0-or-later
+"""
+
+import os
+import sys
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, APP_DIR)
+
+# Arquivos que precisam estar ao lado do main.py.
+_REQUIRED = [
+    "core/__init__.py", "core/translator.py", "core/models.py",
+    "core/secret_store.py", "core/updater.py",
+    "ui/__init__.py", "ui/window.py", "ui/preferences.py", "ui/updates.py",
+    "ui/model_updates.py", "ui/utils.py",
+]
+_missing = [f for f in _REQUIRED if not os.path.isfile(os.path.join(APP_DIR, f))]
+if _missing:
+    sys.stderr.write(
+        "BR-translator: arquivos ausentes em " + APP_DIR + ":\n"
+        + "".join(f"  - {f}\n" for f in _missing)
+        + "Copie-os do repositório para essa pasta.\n")
+    sys.exit(1)
+
+import core  # noqa: E402
+
+# O modo terminal é tratado antes de importar o GTK, para funcionar até em
+# sessões sem interface gráfica (SSH, TTY, scripts).
+if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--cli":
+        sys.exit(core.cli_main(sys.argv[2:]))
+    if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-V"):
+        print(f"{core.APP_NAME} {core.VERSION}")
+        sys.exit(0)
+
+try:
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
+except (ImportError, ValueError) as _exc:
+    sys.stderr.write(
+        f"{core.APP_NAME}: não foi possível carregar GTK 4/libadwaita ({_exc}).\n"
+        "Instale: python-gobject, gtk4 e libadwaita (Arch/BigLinux) ou\n"
+        "python3-gi, gir1.2-gtk-4.0 e gir1.2-adw-1 (Debian/Ubuntu).\n"
+        "Para usar só no terminal: br-translator --cli \"texto\"\n")
+    sys.exit(1)
+
+from core import updater  # noqa: E402
+from ui import TranslatorWindow  # noqa: E402
+from ui.utils import load_css  # noqa: E402
+
+# Ícones do próprio app: em /usr/share/icons depois de instalado, ou ../icons ao
+# rodar direto do repositório (usr/share/br-translator -> usr/share/icons).
+LOCAL_ICONS = os.path.normpath(os.path.join(APP_DIR, "..", "icons"))
+
+
+class BRTranslatorApp(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=core.APP_ID,
+                         flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.main_path = os.path.abspath(__file__)
+        self.config = core.Config()
+        self.history = core.History(limit=int(self.config.get("history_limit", 200)))
+        opt = GLib.OptionFlags.NONE
+        self.add_main_option("text", 0, opt, GLib.OptionArg.STRING,
+                             "Texto a traduzir ao abrir", "TEXTO")
+        self.add_main_option("source", 0, opt, GLib.OptionArg.STRING,
+                             "Idioma de origem (auto, en, pt-BR…)", "IDIOMA")
+        self.add_main_option("target", 0, opt, GLib.OptionArg.STRING,
+                             "Idioma de destino (pt-BR, en, es…)", "IDIOMA")
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        GLib.set_application_name(core.APP_NAME)
+
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        if os.path.isdir(LOCAL_ICONS) and LOCAL_ICONS not in theme.get_search_path():
+            theme.add_search_path(LOCAL_ICONS)
+        Gtk.Window.set_default_icon_name(core.APP_ID)
+        load_css()
+
+        quit_action = Gio.SimpleAction.new("quit", None)
+        quit_action.connect("activate", lambda *_: self.quit())
+        self.add_action(quit_action)
+        self.set_accels_for_action("app.quit", ["<Control>q"])
+
+    def do_activate(self):
+        win = self.props.active_window or TranslatorWindow(self)
+        win.present()
+
+    def do_command_line(self, command_line):
+        """Recebe os argumentos da primeira execução ou de uma segunda chamada
+        (instância única): o texto vai para a janela que já está aberta."""
+        opts = command_line.get_options_dict().end().unpack()
+        args = [a for a in command_line.get_arguments()[1:] if a]
+        self.activate()
+        win = self.props.active_window
+        source = core.normalize_lang(opts.get("source"))
+        target = core.normalize_lang(opts.get("target"))
+        if source or target:
+            win.set_languages(source, target if target != core.AUTO else None)
+        text = (opts.get("text") or " ".join(args)).strip()
+        if text:
+            win.set_input_text(text, translate=True)
+        return 0
+
+
+    def restart(self):
+        """Reabre o app (depois de uma atualização) substituindo este processo."""
+        cmd = updater.restart_command(self.main_path)
+        if not cmd:
+            self.quit()
+            return
+        win = self.props.active_window
+        if win:
+            win.save_state()
+        self.config.save()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.execv(cmd[0], cmd)
+
+
+def main() -> int:
+    app = BRTranslatorApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
