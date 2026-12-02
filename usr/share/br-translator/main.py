@@ -26,7 +26,7 @@ _REQUIRED = [
     "core/__init__.py", "core/translator.py", "core/models.py",
     "core/secret_store.py", "core/updater.py",
     "ui/__init__.py", "ui/window.py", "ui/preferences.py", "ui/updates.py",
-    "ui/model_updates.py", "ui/utils.py",
+    "ui/model_updates.py", "ui/model_selector.py", "ui/utils.py",
 ]
 _missing = [f for f in _REQUIRED if not os.path.isfile(os.path.join(APP_DIR, f))]
 if _missing:

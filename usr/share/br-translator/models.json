@@ -18,6 +18,10 @@
         "sabia-3-2024-07-15": "sabiazinho-4",
         "sabia-3-2024-09-09": "sabiazinho-4",
         "sabiazinho-3-2024-11-13": "sabiazinho-4"
+      },
+      "fixed_temperature": {
+        "S5": 1,
+        "S5-nano": 1
       }
     },
     "openrouter": {
@@ -26,7 +30,8 @@
         "~google/gemini-flash-latest",
         "openrouter/auto"
       ],
-      "replacements": {}
+      "replacements": {},
+      "fixed_temperature": {}
     }
   }
 }

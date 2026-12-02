@@ -19,6 +19,12 @@ CSS = """
 .br-pane-toolbar { padding: 4px 6px 6px 10px; }
 .br-status { font-size: 0.9em; }
 .br-history-meta { font-size: 0.85em; }
+.br-tag {
+  font-size: 0.75em; font-weight: bold; padding: 0 7px; border-radius: 99px;
+  background-color: alpha(@accent_bg_color, 0.15); color: @accent_color;
+}
+.br-controls { margin-top: 2px; }
+.br-translate { padding-left: 32px; padding-right: 32px; }
 """
 
 

@@ -222,6 +222,7 @@ DEFAULTS: dict = {
     "history_limit": 200,
     "window_width": 1000,
     "window_height": 620,
+    "recent_models": [],           # "provedor:modelo" usados recentemente (seletor)
     # Atualizações
     "check_updates": True,         # verificar ao abrir o app
     "last_update_check": 0.0,      # timestamp da última verificação automática
@@ -782,9 +783,13 @@ def translate(req: TranslationRequest, config: Config,
         if out and on_text:
             on_text(out, parser)
 
+    # Alguns modelos só aceitam uma temperatura (ex.: S5 da Maritaca = 1).
+    fixed = config.catalog.fixed_temperature(provider_id, model)
+    temperature = fixed if fixed is not None else float(config.get("temperature", 0.2))
+
     chat_completion(
         provider_id, config.api_key(provider_id), model, build_messages(req),
-        temperature=float(config.get("temperature", 0.2)),
+        temperature=temperature,
         timeout=float(config.get("timeout", 90)),
         stream=config.get("stream", True) if stream is None else stream,
         base_url=config.base_url(provider_id),
@@ -845,6 +850,8 @@ def _cli_update_models(config: "Config") -> int:
     config.save()
     if upd.recommendations is not None:
         print("  recomendações (GitHub): atualizadas")
+    elif upd.recommendations_missing:
+        print("  recomendações: models.json ainda não publicado no GitHub; usando a lista embutida")
     for pid, prov in PROVIDERS.items():
         if pid in upd.lists:
             status = f"{len(upd.lists[pid])} modelos"

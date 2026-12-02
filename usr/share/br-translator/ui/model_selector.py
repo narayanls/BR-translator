@@ -1,0 +1,253 @@
+# -*- coding: utf-8 -*-
+"""
+Seletor de modelo do cabeçalho.
+
+Junta os modelos dos dois provedores numa lista só: escolher o modelo define
+o provedor. Sem busca, mostra os recomendados de cada provedor, o modelo em
+uso e os usados recentemente; com busca, procura em todos os modelos
+conhecidos (catálogo atualizado diariamente, veja core/models.py).
+
+Escolher o modelo "recomendado" de um provedor liga o modo automático: o app
+passa a seguir a recomendação quando ela mudar. Qualquer outro modelo fica
+fixo até o usuário trocar.
+"""
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import GLib, Gtk, Pango  # noqa: E402
+
+import core  # noqa: E402
+from core import models  # noqa: E402
+
+from .model_updates import format_refreshed  # noqa: E402
+
+MAX_RESULTS_PER_PROVIDER = 150
+MAX_RECENT = 8
+
+
+class ModelSelector(Gtk.MenuButton):
+    def __init__(self, window):
+        super().__init__(tooltip_text="Modelo de IA (Ctrl+M)")
+        self.win = window
+        self.cfg = window.config
+        self.catalog = window.config.catalog
+        self._search_source = 0
+
+        # Rótulo do botão: "S5  Maritaca AI ▾"
+        box = Gtk.Box(spacing=6)
+        self.model_label = Gtk.Label(ellipsize=Pango.EllipsizeMode.END, max_width_chars=24)
+        self.model_label.add_css_class("heading")
+        self.provider_label = Gtk.Label()
+        self.provider_label.add_css_class("dim-label")
+        self.provider_label.add_css_class("caption")
+        box.append(self.model_label)
+        box.append(self.provider_label)
+        box.append(Gtk.Image(icon_name="pan-down-symbolic"))
+        self.set_child(box)
+
+        # Popover com busca e lista agrupada por provedor
+        self.popover = Gtk.Popover()
+        self.set_popover(self.popover)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6,
+                       margin_top=6, margin_bottom=6, margin_start=6, margin_end=6)
+        self.search = Gtk.SearchEntry(placeholder_text="Buscar em todos os modelos")
+        self.listbox = Gtk.ListBox(activate_on_single_click=True)
+        self.listbox.add_css_class("navigation-sidebar")
+        self.listbox.set_header_func(self._header_func)
+        scrolled = Gtk.ScrolledWindow(child=self.listbox, min_content_width=440,
+                                      min_content_height=380, vexpand=True)
+        scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        footer = Gtk.Box(spacing=6)
+        self.status = Gtk.Label(xalign=0, hexpand=True, wrap=True, max_width_chars=48)
+        self.status.add_css_class("dim-label")
+        self.status.add_css_class("caption")
+        self.spinner = Gtk.Spinner(visible=False)
+        self.refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic",
+                                      tooltip_text="Atualizar a lista de modelos")
+        self.refresh_btn.add_css_class("flat")
+        footer.append(self.status)
+        footer.append(self.spinner)
+        footer.append(self.refresh_btn)
+        vbox.append(self.search)
+        vbox.append(scrolled)
+        vbox.append(footer)
+        self.popover.set_child(vbox)
+
+        self.search.connect("search-changed", self._on_search_changed)
+        self.search.connect("activate", self._on_search_activate)
+        self.listbox.connect("row-activated", self._on_row_activated)
+        self.refresh_btn.connect("clicked", self._on_refresh)
+        self.popover.connect("show", self._on_show)
+        self.update_label()
+
+    # -- rótulo --------------------------------------------------------------
+    def update_label(self):
+        pid = self.cfg["provider"]
+        model = self.cfg.model(pid)
+        self.model_label.set_text(model)
+        self.provider_label.set_text(core.PROVIDERS[pid].name)
+        auto = " (recomendado, atualiza sozinho)" if self.cfg.model_auto(pid) else ""
+        self.set_tooltip_text(f"{core.PROVIDERS[pid].name} · {model}{auto}\n"
+                              "Clique para escolher outro modelo (Ctrl+M)")
+
+    # -- lista ---------------------------------------------------------------
+    def _on_show(self, _pop):
+        self.search.set_text("")
+        self.rebuild()
+        self.search.grab_focus()
+
+    def _entries(self, query: str):
+        """Lista de (provedor, id, info, recomendado?) a exibir."""
+        query = query.strip().casefold()
+        recent = [tuple(x.split(":", 1)) for x in self.cfg.get("recent_models") or []
+                  if isinstance(x, str) and ":" in x]
+        out = []
+        current_pid = self.cfg["provider"]
+        order = [current_pid] + [p for p in core.PROVIDERS if p != current_pid]
+        for pid in order:  # provedor em uso primeiro
+            infos = self.catalog.models(pid)
+            by_id = {i.id.casefold(): i for i in infos}
+            default = self.catalog.default_model(pid)
+            recommended = self.catalog.recommended(pid)
+            seen = set()
+
+            def add(mid, rec=False):
+                key = mid.casefold()
+                if not mid or key in seen:
+                    return
+                seen.add(key)
+                out.append((pid, mid, by_id.get(key), rec or key == default.casefold()))
+
+            if not query:
+                add(default, True)
+                current = self.cfg.model(pid)
+                if pid == self.cfg["provider"] or not self.cfg.model_auto(pid):
+                    add(current)
+                for rpid, rmid in recent:
+                    if rpid == pid:
+                        add(rmid)
+                for mid in recommended:
+                    add(mid, True)
+            else:
+                count = 0
+                candidates = [*recommended, *(i.id for i in infos)]
+                for mid in candidates:
+                    info = by_id.get(mid.casefold())
+                    text = f"{mid} {info.name if info else ''}".casefold()
+                    if all(part in text for part in query.split()):
+                        before = len(seen)
+                        add(mid, mid in recommended)
+                        count += len(seen) - before
+                        if count >= MAX_RESULTS_PER_PROVIDER:
+                            break
+        return out
+
+    def rebuild(self):
+        # Remove só as linhas (os cabeçalhos de seção saem junto com elas).
+        row = self.listbox.get_row_at_index(0)
+        while row:
+            self.listbox.remove(row)
+            row = self.listbox.get_row_at_index(0)
+
+        query = self.search.get_text()
+        entries = self._entries(query)
+        current = (self.cfg["provider"], self.cfg.model(self.cfg["provider"]).casefold())
+        for pid, mid, info, rec in entries:
+            self.listbox.append(self._make_row(pid, mid, info, rec,
+                                               (pid, mid.casefold()) == current))
+
+        if query and not entries:
+            self.status.set_text("Nenhum modelo encontrado. Pressione Enter para usar "
+                                 f"“{query.strip()}” como ID no provedor atual.")
+        else:
+            totals = [f"{core.PROVIDERS[p].name}: {len(self.catalog.models(p)) or '—'}"
+                      for p in core.PROVIDERS]
+            self.status.set_text(" · ".join(totals) + " modelos · atualizada "
+                                 + format_refreshed(self.catalog.fetched_at()))
+
+    def _make_row(self, pid, mid, info, recommended, selected):
+        row = Gtk.ListBoxRow()
+        row.pid, row.model_id = pid, mid
+        hbox = Gtk.Box(spacing=8, margin_top=3, margin_bottom=3)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
+        title_box = Gtk.Box(spacing=6)
+        title = Gtk.Label(label=mid, xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        title_box.append(title)
+        if recommended and mid.casefold() == self.catalog.default_model(pid).casefold():
+            tag = Gtk.Label(label="recomendado")
+            tag.add_css_class("br-tag")
+            title_box.append(tag)
+        vbox.append(title_box)
+        desc = info.describe() if info else ""
+        if desc:
+            sub = Gtk.Label(label=desc, xalign=0, ellipsize=Pango.EllipsizeMode.END)
+            sub.add_css_class("dim-label")
+            sub.add_css_class("caption")
+            vbox.append(sub)
+        hbox.append(vbox)
+        check = Gtk.Image(icon_name="object-select-symbolic", opacity=1 if selected else 0)
+        hbox.append(check)
+        row.set_child(hbox)
+        return row
+
+    def _header_func(self, row, before):
+        if before is not None and before.pid == row.pid:
+            row.set_header(None)
+            return
+        prov = core.PROVIDERS[row.pid]
+        text = prov.name
+        if prov.models_need_key and not self.cfg.api_key(row.pid):
+            text += " — sem chave de API"
+        label = Gtk.Label(label=text, xalign=0, margin_start=6,
+                          margin_top=6 if before is None else 12, margin_bottom=2)
+        label.add_css_class("heading")
+        label.add_css_class("dim-label")
+        row.set_header(label)
+
+    # -- eventos -------------------------------------------------------------
+    def _on_search_changed(self, _entry):
+        if self._search_source:
+            GLib.source_remove(self._search_source)
+        self._search_source = GLib.timeout_add(150, self._run_search)
+
+    def _run_search(self):
+        self._search_source = 0
+        self.rebuild()
+        return GLib.SOURCE_REMOVE
+
+    def _on_search_activate(self, entry):
+        row = self.listbox.get_row_at_index(0)
+        if row:
+            self._on_row_activated(self.listbox, row)
+            return
+        text = entry.get_text().strip()
+        if text and models._valid_id(text):
+            self.popover.popdown()
+            self.win.select_model(self.cfg["provider"], text)
+
+    def _on_row_activated(self, _lb, row):
+        self.popover.popdown()
+        self.win.select_model(row.pid, row.model_id)
+
+    def _on_refresh(self, _btn):
+        self.spinner.set_visible(True)
+        self.spinner.start()
+        self.refresh_btn.set_sensitive(False)
+
+        def done(_upd):
+            self.spinner.stop()
+            self.spinner.set_visible(False)
+            self.refresh_btn.set_sensitive(True)
+            if self.popover.get_visible():
+                self.rebuild()
+
+        self.win.models.refresh(manual=True, on_finished=done)
+
+
+def remember_recent(cfg, pid, model):
+    """Guarda o modelo entre os usados recentemente (para aparecer na lista)."""
+    key = f"{pid}:{model}"
+    recent = [x for x in (cfg.get("recent_models") or []) if x != key]
+    cfg["recent_models"] = [key, *recent][:MAX_RECENT]

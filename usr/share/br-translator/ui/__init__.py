@@ -6,6 +6,7 @@ Interface gráfica do BR-translator (GTK 4 + libadwaita).
     preferences.py     diálogo de Preferências
     updates.py         banner e diálogos de atualização do app
     model_updates.py   atualização diária da lista de modelos e avisos
+    model_selector.py  seletor de modelo do cabeçalho (os dois provedores)
     utils.py           CSS, constantes e funções auxiliares de widgets
 
 Licença: GPL-3.0-or-later

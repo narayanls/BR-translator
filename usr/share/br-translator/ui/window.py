@@ -15,8 +15,9 @@ import core  # noqa: E402
 
 from core import updater  # noqa: E402
 
-from .preferences import PreferencesDialog  # noqa: E402
+from .model_selector import ModelSelector, remember_recent  # noqa: E402
 from .model_updates import ModelUpdateManager  # noqa: E402
+from .preferences import PreferencesDialog  # noqa: E402
 from .updates import UpdateManager  # noqa: E402
 from .utils import (  # noqa: E402
     INVALID_POS,
@@ -32,6 +33,7 @@ SHORTCUTS = [
     ("Esc", "Cancelar a tradução em andamento"),
     ("Ctrl + Shift + S", "Inverter idiomas e textos"),
     ("Ctrl + Shift + C", "Copiar a tradução"),
+    ("Ctrl + M", "Escolher o modelo de IA"),
     ("Ctrl + L", "Limpar os textos"),
     ("Ctrl + H", "Abrir o histórico"),
     ("Ctrl + ,", "Preferências"),
@@ -78,10 +80,9 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self.window_title = Adw.WindowTitle(title=core.APP_NAME)
         header.set_title_widget(self.window_title)
 
-        self.provider_dd = make_dropdown([core.PROVIDERS[p].name for p in core.PROVIDER_IDS],
-                                         "Provedor de IA")
-        self.provider_dd.connect("notify::selected", self._on_provider_changed)
-        header.pack_start(self.provider_dd)
+        # Um seletor só para os modelos dos dois provedores: o modelo define o provedor.
+        self.model_selector = ModelSelector(self)
+        header.pack_start(self.model_selector)
 
         menu = Gio.Menu()
         menu.append("Preferências", "win.preferences")
@@ -120,13 +121,9 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self.tgt_dd.set_hexpand(True)
         self.tgt_dd.connect("notify::selected", self._on_lang_changed)
 
-        self.tone_dd = make_dropdown([t[1] for t in core.TONES], "Tom da tradução")
-        self.tone_dd.connect("notify::selected", self._on_tone_changed)
-
         langbar.append(self.src_dd)
         langbar.append(self.swap_btn)
         langbar.append(self.tgt_dd)
-        langbar.append(self.tone_dd)
 
         # Painéis de texto
         self.panes = Gtk.Box(spacing=12, homogeneous=True, vexpand=True)
@@ -139,15 +136,11 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self.count_label.add_css_class("dim-label")
         self.count_label.add_css_class("br-status")
         src_bar.append(self.count_label)
-        src_bar.append(icon_button("edit-paste-symbolic", "Colar", self._on_paste))
         clear_btn = icon_button("edit-clear-all-symbolic", "Limpar (Ctrl+L)")
         clear_btn.set_action_name("win.clear")
         src_bar.append(clear_btn)
-        self.translate_btn = Gtk.Button(label="Traduzir", tooltip_text="Traduzir (Ctrl+Enter)",
-                                        valign=Gtk.Align.CENTER)
-        self.translate_btn.add_css_class("suggested-action")
-        self.translate_btn.connect("clicked", self._on_translate_clicked)
-        src_bar.append(self.translate_btn)
+        src_bar.append(icon_button("edit-copy-symbolic", "Copiar texto original",
+                                   lambda _b: self.copy_source()))
         src_pane.append(src_bar)
 
         tgt_pane, self.tgt_view, self.tgt_placeholder = self._make_text_pane(
@@ -168,10 +161,14 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self.panes.append(src_pane)
         self.panes.append(tgt_pane)
 
+        # Abaixo dos balões: tom (esquerda), Traduzir (centro), temperatura (direita).
+        self.controls = self._build_controls()
+
         body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
                        margin_top=6, margin_bottom=12, margin_start=12, margin_end=12)
         body.append(langbar)
         body.append(self.panes)
+        body.append(self.controls)
 
         # Faixa "nova versão disponível" (aparece só quando há atualização).
         self.update_banner = None
@@ -207,12 +204,59 @@ class TranslatorWindow(Adw.ApplicationWindow):
             "changed", lambda b: self.tgt_placeholder.set_visible(b.get_char_count() == 0))
         self._on_source_changed(src_buf)
 
+    def _build_controls(self) -> Gtk.CenterBox:
+        tone_box = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        tone_label = Gtk.Label(label="Tom")
+        tone_label.add_css_class("dim-label")
+        self.tone_dd = make_dropdown([t[1] for t in core.TONES], "Tom da tradução")
+        self.tone_dd.connect("notify::selected", self._on_tone_changed)
+        tone_box.append(tone_label)
+        tone_box.append(self.tone_dd)
+
+        self.translate_btn = Gtk.Button(label="Traduzir", tooltip_text="Traduzir (Ctrl+Enter)",
+                                        valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER)
+        self.translate_btn.add_css_class("suggested-action")
+        self.translate_btn.add_css_class("pill")
+        self.translate_btn.add_css_class("br-translate")
+        self.translate_btn.connect("clicked", self._on_translate_clicked)
+
+        temp_box = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
+        temp_label = Gtk.Label(label="Temperatura")
+        temp_label.add_css_class("dim-label")
+        self.temp_label = temp_label
+        self.temp_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.0, 1.5, 0.1)
+        self.temp_scale.set_size_request(150, -1)
+        self.temp_scale.set_digits(1)
+        self.temp_scale.set_draw_value(True)
+        self.temp_scale.set_value_pos(Gtk.PositionType.RIGHT)
+        self.temp_scale.set_round_digits(1)
+        self.temp_scale.set_tooltip_text("Baixa: tradução mais fiel e previsível.\n"
+                                         "Alta: mais livre e criativa.")
+        self.temp_scale.add_mark(0.2, Gtk.PositionType.BOTTOM, None)
+        self.temp_scale.connect("value-changed", self._on_temperature_changed)
+        temp_box.append(temp_label)
+        temp_box.append(self.temp_scale)
+        self.temp_box = temp_box
+
+        controls = Gtk.CenterBox()
+        controls.add_css_class("br-controls")
+        controls.set_start_widget(tone_box)
+        controls.set_center_widget(self.translate_btn)
+        controls.set_end_widget(temp_box)
+        self._controls_parts = (tone_box, temp_box)
+        return controls
+
     def _set_narrow(self, narrow):
-        """Layout compacto: painéis empilhados e o seletor de tom escondido
-        (o tom continua disponível nas Preferências)."""
-        self.panes.set_orientation(Gtk.Orientation.VERTICAL if narrow
-                                   else Gtk.Orientation.HORIZONTAL)
-        self.tone_dd.set_visible(not narrow)
+        """Layout compacto: balões e controles empilhados."""
+        vertical, horizontal = Gtk.Orientation.VERTICAL, Gtk.Orientation.HORIZONTAL
+        self.panes.set_orientation(vertical if narrow else horizontal)
+        self.controls.set_orientation(vertical if narrow else horizontal)
+        # No cabeçalho estreito, mostra só o nome do modelo.
+        self.model_selector.provider_label.set_visible(not narrow)
+        for part in self._controls_parts:
+            part.set_halign(Gtk.Align.CENTER if narrow else Gtk.Align.FILL)
+            part.set_margin_top(4 if narrow else 0)
+            part.set_margin_bottom(4 if narrow else 0)
 
     def _make_text_pane(self, placeholder):
         pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
@@ -220,7 +264,8 @@ class TranslatorWindow(Adw.ApplicationWindow):
         view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False,
                             left_margin=14, right_margin=14, top_margin=12, bottom_margin=12)
         view.add_css_class("br-text")
-        scrolled = Gtk.ScrolledWindow(child=view, vexpand=True, hexpand=True)
+        scrolled = Gtk.ScrolledWindow(child=view, vexpand=True, hexpand=True,
+                                      min_content_height=140)
         scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
         label = Gtk.Label(label=placeholder, xalign=0, halign=Gtk.Align.START,
                           valign=Gtk.Align.START, margin_start=16, margin_top=12,
@@ -249,6 +294,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
         add("preferences", self.show_preferences, ["<Control>comma"])
         add("shortcuts", self.show_shortcuts)
         add("about", self.show_about)
+        add("choose-model", self.model_selector.popup, ["<Control>m"])
         add("check-updates", lambda: self.updates.check(manual=True))
         add("show-update", self.updates.show_release_dialog)
         self._actions["cancel"].set_enabled(False)
@@ -258,19 +304,62 @@ class TranslatorWindow(Adw.ApplicationWindow):
         cfg = self.config
         self._suppress = True
         try:
-            self.provider_dd.set_selected(core.PROVIDER_IDS.index(cfg["provider"]))
             src = cfg.get("source_lang", core.AUTO)
             tgt = cfg.get("target_lang", "pt-BR")
             self.src_dd.set_selected(self.src_codes.index(src) if src in self.src_codes else 0)
             self.tgt_dd.set_selected(self.tgt_codes.index(tgt) if tgt in self.tgt_codes else 0)
             self.tone_dd.set_selected(core.TONE_IDS.index(cfg["tone"]))
+            self.temp_scale.set_value(float(cfg.get("temperature", 0.2)))
         finally:
             self._suppress = False
-        self._update_subtitle()
+        self.model_selector.update_label()
+        self._update_temperature_lock()
 
-    def _update_subtitle(self):
+    TEMP_TOOLTIP = "Baixa: tradução mais fiel e previsível.\nAlta: mais livre e criativa."
+
+    def _update_temperature_lock(self):
+        """Modelos como S5 e S5-nano só aceitam uma temperatura: mostra o valor
+        obrigatório e trava o controle. Ao trocar de modelo, volta o valor do
+        usuário (que nunca é sobrescrito na configuração)."""
         pid = self.config["provider"]
-        self.window_title.set_subtitle(f"{core.PROVIDERS[pid].name} · {self.config.model(pid)}")
+        model = self.config.model(pid)
+        fixed = self.config.catalog.fixed_temperature(pid, model)
+        self._suppress = True
+        try:
+            if fixed is not None:
+                self.temp_label.set_label("Temperatura fixa")
+                self.temp_scale.set_value(fixed)
+                self.temp_box.set_tooltip_text(
+                    f"O modelo {model} só aceita temperatura {fixed:.1f}".replace(".", ","))
+                self.temp_scale.set_tooltip_text(None)
+            else:
+                self.temp_label.set_label("Temperatura")
+                self.temp_scale.set_value(float(self.config.get("temperature", 0.2)))
+                self.temp_box.set_tooltip_text(None)
+                self.temp_scale.set_tooltip_text(self.TEMP_TOOLTIP)
+        finally:
+            self._suppress = False
+        self.temp_box.set_sensitive(fixed is None)
+
+    def select_model(self, pid, model):
+        """Chamado pelo seletor: o modelo escolhido define o provedor. O
+        recomendado liga o modo automático (segue as próximas recomendações)."""
+        catalog = self.config.catalog
+        auto = model.casefold() == catalog.default_model(pid).casefold()
+        self.config["provider"] = pid
+        self.config.set_model(pid, model, auto=auto)
+        if auto:
+            self.config[f"{pid}_model_last"] = catalog.default_model(pid)
+        remember_recent(self.config, pid, model)
+        self.config.save()
+        self.model_selector.update_label()
+        self._update_temperature_lock()
+        if not self.config.api_key(pid):
+            self.toast(f"Configure a chave de API do {core.PROVIDERS[pid].name}",
+                       button=("Configurar", "win.preferences"))
+        elif catalog.is_available(pid, model) is False:
+            self.toast(f"{model} não aparece na lista atual do {core.PROVIDERS[pid].name}")
+        self._maybe_auto(300)
 
     def set_languages(self, source=None, target=None):
         if source in self.src_codes:
@@ -279,15 +368,6 @@ class TranslatorWindow(Adw.ApplicationWindow):
             self.tgt_dd.set_selected(self.tgt_codes.index(target))
 
     # -- eventos ------------------------------------------------------------
-    def _on_provider_changed(self, dd, _pspec):
-        idx = dd.get_selected()
-        if idx == INVALID_POS or self._suppress:
-            return
-        self.config["provider"] = core.PROVIDER_IDS[idx]
-        self.config.save()
-        self._update_subtitle()
-        self._maybe_auto(300)
-
     def _on_lang_changed(self, _dd, _pspec):
         if self._suppress:
             return
@@ -306,6 +386,13 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self.config["tone"] = core.TONE_IDS[idx]
         self.config.save()
         self._maybe_auto(300)
+
+    def _on_temperature_changed(self, scale):
+        if self._suppress:
+            return
+        self.config["temperature"] = round(scale.get_value(), 1)
+        self.config.save()
+        self._maybe_auto(600)
 
     def _on_source_changed(self, buf):
         n = buf.get_char_count()
@@ -333,24 +420,6 @@ class TranslatorWindow(Adw.ApplicationWindow):
             self.cancel_translation()
         else:
             self.start_translation()
-
-    def _on_paste(self, _btn):
-        clipboard = self.get_clipboard()
-
-        def done(cb, res):
-            try:
-                text = cb.read_text_finish(res)
-            except GLib.Error:
-                text = None
-            if not text:
-                self.toast("A área de transferência não contém texto")
-                return
-            buf = self.src_view.get_buffer()
-            buf.delete_selection(True, True)
-            buf.insert_at_cursor(text)
-            self.src_view.grab_focus()
-
-        clipboard.read_text_async(None, done)
 
     def save_state(self):
         """Guarda o tamanho da janela e a configuração (ao fechar ou reiniciar)."""
@@ -529,6 +598,14 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self._last_result = None
         self.status_label.set_text("")
         self._on_source_changed(self.src_view.get_buffer())
+
+    def copy_source(self):
+        text = buffer_text(self.src_view.get_buffer()).strip()
+        if not text:
+            self.toast("Não há texto para copiar")
+            return
+        self.get_clipboard().set(text)
+        self.toast("Texto original copiado")
 
     def copy_translation(self):
         text = buffer_text(self.tgt_view.get_buffer()).strip()

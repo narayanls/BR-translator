@@ -2,8 +2,9 @@
 """
 Atualização da lista de modelos na interface.
 
-Roda sozinha na primeira abertura do app em cada dia (e quando o usuário
-pede). A busca na rede acontece numa thread; o resultado é aplicado na
+Roda sozinha na primeira abertura do app em cada dia, quando uma chave de
+API nova é salva nas Preferências (só para aquele provedor) e quando o
+usuário pede. A busca na rede acontece numa thread; o resultado é aplicado na
 thread da interface, que também mostra os avisos:
 
   - o modelo recomendado mudou (quem usa o modo recomendado já passa a usá-lo);
@@ -41,27 +42,37 @@ class ModelUpdateManager:
         self.catalog = window.config.catalog
         self._running = False
         self._callbacks = []
+        self._queued = None   # pedido que chegou durante outra atualização
 
     @property
     def running(self) -> bool:
         return self._running
 
     def auto_refresh(self):
-        """Primeira abertura do dia: atualiza em segundo plano, sem alarde."""
-        if self.catalog.needs_daily_refresh():
-            self.refresh(manual=False)
+        """Ao abrir: atualiza em segundo plano o que ainda não foi atualizado
+        hoje (recomendações e/ou provedores), sem alarde."""
+        recs, providers = self.catalog.pending(self.cfg)
+        if recs or providers:
+            self.refresh(manual=False, providers=providers, recommendations=recs)
         else:
             # Mesmo sem baixar nada, confere a configuração contra o cache
             # (ex.: o usuário trocou de modelo e ele já constava como removido).
             self._notify(models.check_models(self.cfg, self.catalog))
             self.cfg.save()
 
-    def refresh(self, manual=True, on_finished=None):
-        """Atualiza recomendações e listas. on_finished(update) é chamado na
-        thread da interface quando termina."""
+    def refresh(self, manual=True, on_finished=None, providers=None, recommendations=True):
+        """Atualiza recomendações e listas (providers=None: todos).
+        on_finished(update) é chamado na thread da interface quando termina."""
         if on_finished:
             self._callbacks.append(on_finished)
         if self._running:
+            # Junta com um pedido já na fila; roda quando a atual terminar.
+            q = self._queued or {"manual": False, "providers": [], "recommendations": False}
+            q["manual"] = q["manual"] or manual
+            q["recommendations"] = q["recommendations"] or recommendations
+            q["providers"] = (None if providers is None or q["providers"] is None
+                              else sorted(set(q["providers"]) | set(providers)))
+            self._queued = q
             return
         self._running = True
         if manual:
@@ -69,7 +80,7 @@ class ModelUpdateManager:
 
         def worker():
             try:
-                upd = models.fetch_update(self.cfg)
+                upd = models.fetch_update(self.cfg, providers, recommendations)
             except Exception as exc:  # nunca deixar a interface esperando
                 upd = models.CatalogUpdate(errors={"recommendations": str(exc)})
             GLib.idle_add(self._done, upd, manual)
@@ -87,7 +98,13 @@ class ModelUpdateManager:
         if manual:
             self.win.toast(self._summary(upd), timeout=6)
         elif upd.errors:
-            print(f"[{core.APP_NAME}] Atualização de modelos incompleta: {upd.errors}")
+            print(f"[{core.APP_NAME}] Atualização de modelos incompleta (tenta de novo na "
+                  f"próxima abertura): {upd.errors}")
+
+        queued, self._queued = self._queued, None
+        if queued:
+            self.refresh(**queued)
+            return GLib.SOURCE_REMOVE  # os callbacks esperam a próxima rodada
 
         callbacks, self._callbacks = self._callbacks, []
         for cb in callbacks:
@@ -99,7 +116,7 @@ class ModelUpdateManager:
 
     @staticmethod
     def _summary(upd) -> str:
-        if not upd.any_success:
+        if not upd.any_success and not upd.skipped:
             return "Não foi possível atualizar a lista de modelos (sem conexão?)"
         parts = []
         for pid, prov in core.PROVIDERS.items():

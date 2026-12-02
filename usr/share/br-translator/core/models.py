@@ -13,8 +13,10 @@ desativadas). Este módulo junta três fontes:
      nomes/preços no seletor e detectar modelos que deixaram de existir.
 
 A atualização roda automaticamente na primeira abertura do app em cada dia
-(veja needs_daily_refresh) e fica em cache em
-~/.cache/br-translator/models.json.
+e fica em cache em ~/.cache/br-translator/models.json. O controle do dia é
+feito por fonte (recomendações e cada provedor): um provedor que foi pulado
+por falta de chave, ou que falhou, é consultado de novo assim que possível
+(veja ModelCatalog.pending).
 
 Licença: GPL-3.0-or-later
 """
@@ -53,6 +55,11 @@ MODELS_URL = os.environ.get(
     "BR_TRANSLATOR_MODELS_URL",
     f"https://raw.githubusercontent.com/{_GITHUB_REPO}/main/usr/share/br-translator/models.json",
 )
+
+# Modelos que só aceitam uma temperatura (usado se o models.json não disser nada).
+BUILTIN_FIXED_TEMPERATURE = {
+    "maritaca": {"S5": 1.0, "S5-nano": 1.0},
+}
 
 # IDs aceitos vindos de fora (evita lixo ou valores absurdos no models.json remoto).
 _ID_RE = re.compile(r"^[\w.~:/@+\-]{1,200}$")
@@ -96,13 +103,16 @@ class ModelInfo:
 class CatalogUpdate:
     """Resultado de uma busca na rede (feita fora da thread da interface)."""
     recommendations: Optional[dict] = None
+    recommendations_checked: bool = False   # consultou o GitHub (com ou sem arquivo)
+    recommendations_missing: bool = False   # models.json ainda não publicado (HTTP 404)
     lists: Dict[str, List[ModelInfo]] = field(default_factory=dict)
     errors: Dict[str, str] = field(default_factory=dict)
     skipped: List[str] = field(default_factory=list)   # provedores sem chave
 
     @property
     def any_success(self) -> bool:
-        return self.recommendations is not None or bool(self.lists)
+        return (self.recommendations is not None or self.recommendations_missing
+                or bool(self.lists))
 
 
 @dataclass
@@ -149,7 +159,14 @@ def _clean_recommendations(data) -> dict:
         if isinstance(repl, dict):
             clean["replacements"] = {k: v for k, v in repl.items()
                                      if _valid_id(k) and _valid_id(v)}
-        if clean.get("default") or clean.get("recommended") or clean.get("replacements"):
+        fixed = rec.get("fixed_temperature")
+        if isinstance(fixed, dict):
+            clean["fixed_temperature"] = {
+                k: float(v) for k, v in fixed.items()
+                if _valid_id(k) and isinstance(v, (int, float)) and 0 <= float(v) <= 2
+            }
+        if any(k in clean for k in ("default", "recommended", "replacements",
+                                    "fixed_temperature")):
             out[pid] = clean
     return out
 
@@ -184,7 +201,20 @@ class ModelCatalog:
             "recommended": remote.get("recommended") or bundled.get("recommended")
             or list(builtin.suggested_models),
             "replacements": {**bundled.get("replacements", {}), **remote.get("replacements", {})},
+            # A lista remota substitui a embutida por inteiro (assim dá para
+            # remover uma restrição pelo GitHub, se o provedor mudar a regra).
+            "fixed_temperature": (remote["fixed_temperature"] if "fixed_temperature" in remote
+                                  else bundled["fixed_temperature"] if "fixed_temperature" in bundled
+                                  else BUILTIN_FIXED_TEMPERATURE.get(pid, {})),
         }
+
+    def fixed_temperature(self, pid: str, model: str) -> Optional[float]:
+        """Temperatura obrigatória do modelo (ex.: S5 só aceita 1), ou None."""
+        key = (model or "").casefold()
+        for mid, value in self._recs(pid)["fixed_temperature"].items():
+            if mid.casefold() == key:
+                return value
+        return None
 
     def recommended(self, pid: str) -> List[str]:
         rec = self._recs(pid)
@@ -242,20 +272,41 @@ class ModelCatalog:
         return model.casefold() in ids
 
     # -- atualização ---------------------------------------------------------
-    def needs_daily_refresh(self, day: Optional[str] = None) -> bool:
-        """True na primeira abertura do dia (ou se a última tentativa falhou)."""
-        return self._cache.get("refresh_day") != (day or today())
+    def pending(self, config, day: Optional[str] = None):
+        """O que ainda precisa ser atualizado hoje: (recomendações?, [provedores]).
+
+        Um provedor entra quando a lista dele não é de hoje E dá para
+        consultá-lo (tem chave, ou não precisa). Assim, ao informar uma chave
+        depois da primeira abertura do dia, a lista daquele provedor é baixada
+        na próxima abertura (ou na hora, pelas Preferências)."""
+        day = day or today()
+        recs = self._cache.get("recommendations_day") != day
+        providers = []
+        for pid, prov in PROVIDERS.items():
+            entry = (self._cache.get("lists") or {}).get(pid) or {}
+            if entry.get("day") == day:
+                continue
+            if prov.models_need_key and not config.api_key(pid):
+                continue
+            providers.append(pid)
+        return recs, providers
+
+    def needs_daily_refresh(self, config, day: Optional[str] = None) -> bool:
+        recs, providers = self.pending(config, day)
+        return recs or bool(providers)
 
     def apply(self, update: CatalogUpdate, day: Optional[str] = None) -> None:
+        day = day or today()
         with self._lock:
             if update.recommendations is not None:
                 self._cache["recommendations"] = update.recommendations
+            if update.recommendations is not None or update.recommendations_missing:
+                self._cache["recommendations_day"] = day
             lists = self._cache.setdefault("lists", {})
             now = time.time()
             for pid, infos in update.lists.items():
-                lists[pid] = {"fetched": now, "models": [asdict(m) for m in infos]}
+                lists[pid] = {"fetched": now, "day": day, "models": [asdict(m) for m in infos]}
             if update.any_success:
-                self._cache["refresh_day"] = day or today()
                 self._cache["refreshed_at"] = now
             self.save()
 
@@ -299,6 +350,13 @@ def _parse_models(pid: str, data) -> List[ModelInfo]:
     return sorted(out.values(), key=lambda m: m.id.casefold())
 
 
+class RecommendationsMissing(ApiError):
+    """O models.json ainda não existe no GitHub: usa-se a cópia embutida."""
+
+    def __init__(self):
+        super().__init__("models.json ainda não publicado no GitHub; usando a lista embutida")
+
+
 def fetch_recommendations(timeout: float = 15) -> dict:
     req = urllib.request.Request(MODELS_URL, headers={
         "User-Agent": f"{APP_NAME}/{VERSION} (+{REPO_URL})",
@@ -309,6 +367,8 @@ def fetch_recommendations(timeout: float = 15) -> dict:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise RecommendationsMissing() from None
         raise ApiError(f"lista recomendada indisponível (HTTP {exc.code})") from None
     except urllib.error.URLError as exc:
         raise ApiError(f"sem conexão com o GitHub ({exc.reason})") from None
@@ -337,14 +397,21 @@ def fetch_models(pid: str, api_key: str, base_url: Optional[str] = None,
     return models
 
 
-def fetch_update(config, providers: Optional[List[str]] = None) -> CatalogUpdate:
-    """Busca recomendações e listas na rede. Pode demorar: rode numa thread."""
+def fetch_update(config, providers: Optional[List[str]] = None,
+                 recommendations: bool = True) -> CatalogUpdate:
+    """Busca recomendações e listas na rede. Pode demorar: rode numa thread.
+
+    providers=None consulta todos; uma lista vazia não consulta nenhum."""
     upd = CatalogUpdate()
-    try:
-        upd.recommendations = fetch_recommendations()
-    except ApiError as exc:
-        upd.errors["recommendations"] = str(exc)
-    for pid in providers or list(PROVIDERS):
+    if recommendations:
+        upd.recommendations_checked = True
+        try:
+            upd.recommendations = fetch_recommendations()
+        except RecommendationsMissing:
+            upd.recommendations_missing = True
+        except ApiError as exc:
+            upd.errors["recommendations"] = str(exc)
+    for pid in (list(PROVIDERS) if providers is None else providers):
         key = config.api_key(pid)
         if PROVIDERS[pid].models_need_key and not key:
             upd.skipped.append(pid)
