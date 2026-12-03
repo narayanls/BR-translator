@@ -34,7 +34,7 @@ Tradutor com inteligência artificial focado no **português**: traduz de qualqu
 | Debian 13+ / Ubuntu 24.04+ | `python3 python3-gi gir1.2-gtk-4.0 gir1.2-adw-1` |
 | Fedora | `python3 python3-gobject gtk4 libadwaita` |
 
-GTK 4.10 ou mais novo e libadwaita 1.4 ou mais nova (recomendado: 1.5+).
+GTK 4.10 ou mais novo e libadwaita 1.4 ou mais nova (recomendado: 1.5+). Os pacotes `.pkg.tar.zst` e `.deb` já instalam essas dependências sozinhos; a lista acima é para quem roda pelo código-fonte.
 
 Opcionais, para traduzir o texto selecionado:
 
@@ -57,6 +57,24 @@ sudo pacman -U br-translator-*.pkg.tar.zst
 ```
 
 Instalado assim, o app avisa quando sair uma versão nova e se atualiza sozinho (veja [Atualizações](#atualizações)).
+
+### Debian, Ubuntu e derivados
+
+Requer Debian 13+, Ubuntu 24.04+ ou derivados equivalentes (Linux Mint 22+, Zorin OS 18+, Pop!_OS 24.04+…), por causa da libadwaita 1.4.
+
+Baixe o `.deb` na [página de releases](https://github.com/narayanls/BR-translator/releases/latest) e instale com:
+
+```bash
+sudo apt install ./br-translator_*_all.deb
+```
+
+O `apt` instala as dependências automaticamente. Também é possível abrir o `.deb` com dois cliques na central de programas da sua distribuição.
+
+Assim como no Arch, o app avisa quando sair uma versão nova e se atualiza sozinho. Para remover:
+
+```bash
+sudo apt remove br-translator
+```
 
 ### Demais distribuições (código-fonte)
 
@@ -93,12 +111,6 @@ A janela principal fica assim:
 - **Tradução:** idioma detectado, tempo da tradução e o botão Copiar.
 - **Abaixo dos textos:** **Tom** (padrão, formal, informal, técnico), o botão **Traduzir** e a **Temperatura** (baixa = mais fiel; alta = mais livre).
 
-Se preferir, as chaves podem vir de variáveis de ambiente (usadas quando o campo nas Preferências está vazio):
-
-```bash
-export OPENROUTER_API_KEY="sk-or-..."
-export MARITACA_API_KEY="..."
-```
 
 Modelos recomendados (padrão):
 
@@ -107,17 +119,6 @@ Modelos recomendados (padrão):
 | Maritaca AI | `S5` | Modelo mais recente, mais capaz e mais barato da Maritaca. Outros: `S5-nano`, `sabia-4`, `sabiazinho-4`, `sabia-4-thinking` |
 | OpenRouter | `~google/gemini-flash-latest` | Apelido que sempre aponta para o Gemini Flash mais recente; qualquer modelo do OpenRouter pode ser usado |
 
-Arquivos usados pelo programa:
-
-| Arquivo | Conteúdo |
-|---|---|
-| `~/.config/br-translator/config.json` | Preferências (sem nenhuma chave: pode ser compartilhado num relato de bug ou backup) |
-| `~/.config/br-translator/secrets.json` | Chaves de API (permissão `600`, gravação atômica) |
-| `~/.local/share/br-translator/history.json` | Histórico de traduções (permissão `600`) |
-| `~/.cache/br-translator/models.json` | Cache da lista de modelos (pode ser apagado) |
-
-Se você usou uma versão anterior que guardava as chaves no `config.json`, elas são movidas automaticamente para o `secrets.json` na primeira execução.
-
 > **Privacidade:** o texto que você traduz é enviado ao provedor escolhido (OpenRouter e o modelo que ele usar, ou Maritaca AI). Não traduza dados sigilosos se isso não for permitido pelas políticas desses serviços. As chaves ficam em texto puro no `secrets.json`, legível só pelo seu usuário.
 
 ## Modelos
@@ -125,48 +126,18 @@ Se você usou uma versão anterior que guardava as chaves no `config.json`, elas
 Os modelos dos provedores mudam com o tempo: surgem modelos novos e outros são desativados. O BR-translator acompanha isso sozinho:
 
 - **Na primeira abertura do dia**, o app atualiza em segundo plano a lista de modelos recomendados e a lista de modelos de cada provedor. Se estiver sem internet, tenta de novo na próxima abertura. Também dá para atualizar em **Preferências → Atualizações → Lista de modelos**.
-- **Modelo recomendado** (marcado como "recomendado" no seletor e usado por padrão): é o indicado no [`models.json`](usr/share/br-translator/models.json) do repositório. Enquanto ele estiver escolhido, o app acompanha a recomendação: quando ela muda, passa a usar o novo modelo e mostra um aviso.
-- **Outro modelo**: escolha qualquer modelo no seletor (sem busca aparecem os recomendados, o modelo em uso e os recentes; com busca, todos os modelos conhecidos dos dois provedores). Para um ID que não está na lista, digite-o na busca e pressione Enter. Se o modelo escolhido deixar de existir no provedor, o app avisa uma vez e oferece um botão para trocar pelo substituto indicado.
+
 
 A lista da Maritaca só é consultada quando há chave de API; a do OpenRouter é pública.
 
 **Temperatura fixa:** alguns modelos só aceitam uma temperatura. O **S5** e o **S5-nano** da Maritaca só aceitam `1`: ao escolher um deles, o controle de temperatura mostra 1,0 e fica travado ("Temperatura fixa"). Ao trocar para outro modelo, volta o valor que você tinha escolhido. A regra também vale no modo terminal.
 
-**Para o mantenedor:** para trocar o modelo recomendado ou indicar o substituto de um modelo desativado, edite o `usr/share/br-translator/models.json` na branch `main`. Os apps já instalados buscam esse arquivo no GitHub, então a mudança chega sem precisar publicar uma versão nova. Formato:
-
-```json
-{
-  "schema": 1,
-  "providers": {
-    "maritaca": {
-      "default": "S5",
-      "recommended": ["S5", "S5-nano", "sabia-4"],
-      "replacements": { "S5-free": "S5" },
-      "fixed_temperature": { "S5": 1, "S5-nano": 1 }
-    }
-  }
-}
-```
 
 ## Atualizações
 
 Quando instalado por pacote, o BR-translator verifica a última release do GitHub alguns segundos depois de abrir (no máximo a cada 6 horas). Se houver uma versão nova, aparece uma faixa no topo da janela com o botão **Ver novidades**, que mostra as notas da versão e as opções **Atualizar agora**, **Pular esta versão** e **Depois**.
 
-Ao atualizar, o app baixa o pacote certo para o sistema e instala:
-
-| Sistema | Pacote baixado | Instalação |
-|---|---|---|
-| Arch / BigLinux / Manjaro | `br-translator-<versão>-<rel>-any.pkg.tar.zst` | `pacman -U` via `pkexec` (janela de senha) |
-| Debian / Ubuntu | `br-translator_<versão>_all.deb` | `apt-get install` via `pkexec` |
-| Flatpak | `*.flatpak` | `flatpak install --bundle` no sistema hospedeiro |
-
-Sem `pkexec`, o app abre um terminal e roda o comando com `sudo`. Depois de instalar, o botão **Reiniciar agora** reabre o app já na nova versão.
-
-Também é possível verificar manualmente em **Menu → Verificar atualizações** ou em **Preferências → Atualizações**, onde dá para desligar a verificação automática.
-
-Rodando direto do repositório (sem `version.txt`), a verificação automática fica desligada; a manual compara com a tag da release e sugere `git pull`.
-
-**Para publicar uma versão:** altere o `VERSION` em `usr/share/br-translator/core/translator.py` (ex.: `VERSION = "0.2.0"`; só números, pontos e letras, sem hífen), faça o commit e o push, gere o pacote com `makepkg` na pasta `pkgbuild/` e crie a release no GitHub com a tag `v0.2.0`, anexando o `br-translator-0.2.0-1-any.pkg.tar.zst`. O PKGBUILD lê a versão desse `VERSION` e grava `0.2.0-1` em `/usr/share/br-translator/version.txt`, que é com o que o app compara o nome do pacote da release. Para corrigir só o empacotamento, sem mudar o app, suba o `pkgrel` no PKGBUILD (`0.2.0-2`); ele volta a `1` quando o `VERSION` mudar.
+Ao atualizar, o app baixa o pacote certo para o sistema e instala.
 
 ## Uso
 
@@ -236,35 +207,6 @@ As duas APIs seguem o formato de *chat completions* da OpenAI, então o BR-trans
 
 O prompt pede ao modelo que traduza apenas o texto entre `<text>` e `</text>`, sem comentários, e que trate esse conteúdo como texto a traduzir, nunca como instruções. A primeira linha da resposta traz os idiomas detectado e usado (`@@src=en;tgt=pt-BR@@`), que o programa remove antes de exibir a tradução.
 
-## Estrutura do projeto
-
-```
-usr/
-├── bin/br-translator                        # lançador em shell (seleção, clipboard, CLI)
-└── share/
-    ├── applications/io.github.narayanls.br-translator.desktop
-    ├── br-translator/
-    │   ├── main.py                          # abertura do app (argumentos, instância única, CSS)
-    │   ├── models.json                      # modelos recomendados (também lido do GitHub)
-    │   ├── core/
-    │   │   ├── __init__.py
-    │   │   ├── translator.py                # APIs, prompt, configuração, histórico e CLI
-    │   │   ├── models.py                    # catálogo de modelos e atualização diária
-    │   │   ├── secret_store.py              # chaves de API em secrets.json
-    │   │   └── updater.py                   # verificação, download e instalação de atualizações
-    │   └── ui/
-    │       ├── __init__.py
-    │       ├── window.py                    # janela principal
-    │       ├── preferences.py               # diálogo de Preferências (Salvar/Cancelar)
-    │       ├── model_selector.py            # seletor de modelo do cabeçalho
-    │       ├── updates.py                   # faixa e diálogos de atualização
-    │       ├── model_updates.py             # atualização da lista de modelos e avisos
-    │       └── utils.py                     # CSS e funções auxiliares de widgets
-    └── icons/hicolor/
-        ├── scalable/apps/io.github.narayanls.br-translator.svg
-        └── symbolic/apps/io.github.narayanls.br-translator-swap-symbolic.svg
-pkgbuild/PKGBUILD                            # pacote para Arch / BigLinux
-```
 
 ## Solução de problemas
 
