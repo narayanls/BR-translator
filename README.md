@@ -162,7 +162,7 @@ Também é possível verificar manualmente em **Menu → Verificar atualizaçõe
 
 Rodando direto do repositório (sem `version.txt`), a verificação automática fica desligada; a manual compara com a tag da release e sugere `git pull`.
 
-**Para publicar uma versão:** crie uma release no GitHub e anexe o pacote gerado pelo `makepkg` (o nome do arquivo precisa manter o formato acima, porque a versão é lida dele). O PKGBUILD grava a mesma versão em `/usr/share/br-translator/version.txt`, que é com o que o app compara.
+**Para publicar uma versão:** altere o `VERSION` em `usr/share/br-translator/core/translator.py` (ex.: `VERSION = "0.2.0"`; só números, pontos e letras, sem hífen), faça o commit e o push, gere o pacote com `makepkg` na pasta `pkgbuild/` e crie a release no GitHub com a tag `v0.2.0`, anexando o `br-translator-0.2.0-1-any.pkg.tar.zst`. O PKGBUILD lê a versão desse `VERSION` e grava `0.2.0-1` em `/usr/share/br-translator/version.txt`, que é com o que o app compara o nome do pacote da release. Para corrigir só o empacotamento, sem mudar o app, suba o `pkgrel` no PKGBUILD (`0.2.0-2`); ele volta a `1` quando o `VERSION` mudar.
 
 ## Uso
 

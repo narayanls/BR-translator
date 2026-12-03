@@ -109,7 +109,7 @@ def _version_from_asset_name(name: str) -> Optional[str]:
     Extrai a versão do nome do asset — ou seja, a versão REAL do pacote
     (pkgver), que é o que o version.txt registra após a instalação.
 
-      br-translator-26.12.02-1931-any.pkg.tar.zst  ->  26.12.02-1931
+      br-translator-0.2.0-1-any.pkg.tar.zst        ->  0.2.0-1
       br-translator_0.2.0_all.deb                  ->  0.2.0
       br-translator-0.2.0.flatpak                  ->  0.2.0
       io.github.narayanls.br-translator.flatpak    ->  None (quem chama usa a tag)
@@ -166,7 +166,6 @@ def _split_version(version: str) -> Tuple[tuple, Optional[int]]:
       'v0.1.9.4-1'     -> ((0, 1, 9, 4), 1)
       '0.1.9.4'        -> ((0, 1, 9, 4), None)
       '1:0.1.7-2'      -> ((0, 1, 7), 2)      (epoch descartado)
-      '26.12.02-1931'  -> ((26, 12, 2), 1931)
 
     A revisão é o '-N' final: o pkgrel do Arch ou a revisão do bundle
     Flatpak. Ela fica SEPARADA porque nem todo lado a tem — o .deb, o

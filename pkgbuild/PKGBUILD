@@ -19,8 +19,13 @@ optdepends=(
 #conflicts=('')
 #provides=('')
 #replaces=('')
-pkgver=$(date +%y.%m.%d)
-pkgrel=$(date +%H%M)
+# A versão vem do VERSION em usr/share/br-translator/core/translator.py
+# (função pkgver() abaixo): é o único lugar para alterar a cada lançamento.
+# O makepkg atualiza esta linha sozinho depois de ler o VERSION.
+pkgver=0.1.0
+# Suba o pkgrel só para corrigir o empacotamento sem mudar o app; volte a 1
+# quando o VERSION mudar.
+pkgrel=1
 arch=('any')
 license=('GPL-3.0-or-later')
 url="https://github.com/narayanls/${pkgname}"
@@ -33,6 +38,18 @@ if [ -e "${pkgname}.install" ]; then
 elif [ -e "pkgbuild.install" ]; then
     install=pkgbuild.install
 fi
+
+pkgver() {
+    cd "${srcdir}/${pkgname}"
+    local version
+    version=$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' usr/share/br-translator/core/translator.py)
+    # pkgver não aceita hífen nem espaço (ex.: use 0.2.0 ou 0.2.0rc1)
+    if [[ ! "$version" =~ ^[0-9A-Za-z.+_]+$ ]]; then
+        echo "VERSION inválido ou não encontrado em core/translator.py: '${version}'" >&2
+        return 1
+    fi
+    echo "$version"
+}
 
 prepare() {
     cd "${srcdir}/${pkgname}"
