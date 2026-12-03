@@ -1,1 +1,136 @@
-#!/bin/bash
+#!/usr/bin/env bash
+#
+# BR-translator — lançador
+#
+# Uso:
+#   br-translator                    abre a janela
+#   br-translator "texto"            abre a janela já traduzindo o texto
+#   br-translator --selection | -s   traduz o texto selecionado (ideal para atalho de teclado)
+#   br-translator --clipboard | -c   traduz o conteúdo da área de transferência
+#   br-translator --cli [opções]     traduz no terminal (veja: br-translator --cli --help)
+#   br-translator --help | -h        mostra esta ajuda
+#
+# Variáveis de ambiente:
+#   BR_TRANSLATOR_HOME     pasta onde está o main.py (padrão: ../share/br-translator)
+#   BR_TRANSLATOR_PYTHON   interpretador Python (padrão: python3)
+#
+# Licença: GPL-3.0-or-later
+
+set -o pipefail
+
+APP_NAME="br-translator"
+
+# Resolve o diretório real do script (funciona via link simbólico e direto do repositório).
+script_path="$(readlink -f -- "${BASH_SOURCE[0]}")"
+script_dir="$(dirname -- "$script_path")"
+
+if [[ -n "${BR_TRANSLATOR_HOME:-}" ]]; then
+    app_dir="$BR_TRANSLATOR_HOME"
+elif [[ -f "$script_dir/../share/$APP_NAME/main.py" ]]; then
+    app_dir="$(readlink -f -- "$script_dir/../share/$APP_NAME")"
+else
+    app_dir="/usr/share/$APP_NAME"
+fi
+main_py="$app_dir/main.py"
+python_bin="${BR_TRANSLATOR_PYTHON:-python3}"
+
+die() {
+    printf '%s: %s\n' "$APP_NAME" "$*" >&2
+    if [[ ! -t 2 ]] && command -v notify-send >/dev/null 2>&1; then
+        notify-send -a "BR-translator" -i io.github.narayanls.br-translator "BR-translator" "$*"
+    fi
+    exit 1
+}
+
+usage() {
+    sed -n '3,16p' "$script_path" | sed 's/^# \{0,1\}//'
+}
+
+is_wayland() {
+    [[ -n "${WAYLAND_DISPLAY:-}" || "${XDG_SESSION_TYPE:-}" == "wayland" ]]
+}
+
+# Lê a seleção primária (texto marcado com o mouse).
+read_selection() {
+    local text=""
+    if is_wayland && command -v wl-paste >/dev/null 2>&1; then
+        text="$(wl-paste --primary --no-newline 2>/dev/null)"
+    fi
+    if [[ -z "$text" ]] && command -v xclip >/dev/null 2>&1; then
+        text="$(xclip -o -selection primary 2>/dev/null)"
+    fi
+    if [[ -z "$text" ]] && command -v xsel >/dev/null 2>&1; then
+        text="$(xsel --primary --output 2>/dev/null)"
+    fi
+    printf '%s' "$text"
+}
+
+# Lê a área de transferência (Ctrl+C).
+read_clipboard() {
+    local text=""
+    if is_wayland && command -v wl-paste >/dev/null 2>&1; then
+        text="$(wl-paste --no-newline 2>/dev/null)"
+    fi
+    if [[ -z "$text" ]] && command -v xclip >/dev/null 2>&1; then
+        text="$(xclip -o -selection clipboard 2>/dev/null)"
+    fi
+    if [[ -z "$text" ]] && command -v xsel >/dev/null 2>&1; then
+        text="$(xsel --clipboard --output 2>/dev/null)"
+    fi
+    printf '%s' "$text"
+}
+
+missing_clip_tool() {
+    if is_wayland; then
+        echo "instale o pacote wl-clipboard para ler a seleção no Wayland"
+    else
+        echo "instale o pacote xclip (ou xsel) para ler a seleção no X11"
+    fi
+}
+
+[[ -f "$main_py" ]] || die "arquivo não encontrado: $main_py"
+command -v "$python_bin" >/dev/null 2>&1 || die "interpretador não encontrado: $python_bin"
+
+case "${1:-}" in
+    -h|--help|--ajuda)
+        usage
+        exit 0
+        ;;
+    --cli)
+        shift
+        exec "$python_bin" "$main_py" --cli "$@"
+        ;;
+    -s|--selection|--selecao)
+        shift
+        text="$(read_selection)"
+        if [[ -z "${text//[[:space:]]/}" ]]; then
+            # Sem seleção primária: tenta a área de transferência.
+            text="$(read_clipboard)"
+        fi
+        if [[ -z "${text//[[:space:]]/}" ]]; then
+            if ! command -v wl-paste >/dev/null 2>&1 && ! command -v xclip >/dev/null 2>&1 \
+                && ! command -v xsel >/dev/null 2>&1; then
+                die "$(missing_clip_tool)"
+            fi
+            exec "$python_bin" "$main_py" "$@"
+        fi
+        exec "$python_bin" "$main_py" --text "$text" "$@"
+        ;;
+    -c|--clipboard|--area-de-transferencia)
+        shift
+        text="$(read_clipboard)"
+        if [[ -z "${text//[[:space:]]/}" ]]; then
+            exec "$python_bin" "$main_py" "$@"
+        fi
+        exec "$python_bin" "$main_py" --text "$text" "$@"
+        ;;
+    *)
+        # Se a entrada padrão vier de um pipe e não houver argumentos, usa o modo terminal:
+        #   echo "Good morning" | br-translator
+        # (só pipe ou arquivo; lançadores gráficos usam /dev/null e abrem a janela normalmente)
+        if [[ $# -eq 0 && ( -p /dev/stdin || -f /dev/stdin ) ]]; then
+            exec "$python_bin" "$main_py" --cli
+        fi
+        exec "$python_bin" "$main_py" "$@"
+        ;;
+esac

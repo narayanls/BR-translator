@@ -17,6 +17,7 @@ Licença: GPL-3.0-or-later
 
 import os
 import sys
+import traceback
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, APP_DIR)
@@ -101,8 +102,36 @@ class BRTranslatorApp(Adw.Application):
         self.set_accels_for_action("app.quit", ["<Control>q"])
 
     def do_activate(self):
-        win = self.props.active_window or TranslatorWindow(self)
+        win = self.props.active_window
+        if win is None:
+            try:
+                win = TranslatorWindow(self)
+            except Exception:  # noqa: BLE001
+                self._fatal_startup_error()
+                return
         win.present()
+
+    def _fatal_startup_error(self):
+        """A janela não pôde ser criada: mostra o erro e encerra.
+
+        Sem isto o processo continuaria vivo e sem janela, e como o app é de
+        instância única, todo `br-translator` seguinte só repassaria o pedido
+        para esse processo e sairia em silêncio."""
+        details = traceback.format_exc()
+        sys.stderr.write(f"{core.APP_NAME}: erro ao abrir a janela:\n{details}")
+        sys.stderr.flush()
+        if not os.environ.get("BR_TRANSLATOR_NO_ERROR_DIALOG"):
+            try:
+                import subprocess
+                last = details.strip().splitlines()[-1]
+                subprocess.Popen(["notify-send", "-a", core.APP_NAME, "-i", core.APP_ID,
+                                  f"{core.APP_NAME} não abriu", last],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError:
+                pass
+        for win in list(self.get_windows()):
+            win.destroy()
+        self.quit()
 
     def do_command_line(self, command_line):
         """Recebe os argumentos da primeira execução ou de uma segunda chamada
@@ -111,6 +140,8 @@ class BRTranslatorApp(Adw.Application):
         args = [a for a in command_line.get_arguments()[1:] if a]
         self.activate()
         win = self.props.active_window
+        if win is None:  # a janela não abriu (erro já mostrado)
+            return 1
         source = core.normalize_lang(opts.get("source"))
         target = core.normalize_lang(opts.get("target"))
         if source or target:
@@ -138,7 +169,19 @@ class BRTranslatorApp(Adw.Application):
 
 def main() -> int:
     app = BRTranslatorApp()
-    return app.run(sys.argv)
+    try:
+        app.register(None)  # descobre já se outra instância está aberta
+        remote = app.get_is_remote()
+    except GLib.Error:
+        remote = False
+    status = app.run(sys.argv)
+    if remote and sys.stderr.isatty():
+        # Só repassou o pedido para uma instância que já estava aberta.
+        sys.stderr.write(
+            f"{core.APP_NAME} já estava aberto: o pedido foi enviado para a janela existente.\n"
+            "Se nenhuma janela apareceu, feche a instância antiga e abra de novo:\n"
+            "  pkill -f br-translator/main.py && br-translator\n")
+    return status
 
 
 if __name__ == "__main__":

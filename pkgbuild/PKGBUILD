@@ -22,7 +22,7 @@ optdepends=(
 # A versão vem do VERSION em usr/share/br-translator/core/translator.py
 # (função pkgver() abaixo): é o único lugar para alterar a cada lançamento.
 # O makepkg atualiza esta linha sozinho depois de ler o VERSION.
-pkgver=0.1.0
+pkgver=1.0.0
 # Suba o pkgrel só para corrigir o empacotamento sem mudar o app; volte a 1
 # quando o VERSION mudar.
 pkgrel=1
@@ -65,6 +65,9 @@ check() {
     cd "${srcdir}/${pkgname}"
     python -m compileall -q -f usr/share/br-translator >/dev/null
     bash -n usr/bin/br-translator
+    # Garante que o lançador é o script completo (e não um arquivo vazio).
+    grep -q 'main.py' usr/bin/br-translator \
+        || { echo "usr/bin/br-translator não chama o main.py" >&2; return 1; }
 }
 
 package() {
