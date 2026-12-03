@@ -3,7 +3,10 @@
 Tradutor com inteligência artificial focado no **português**: traduz de qualquer idioma para o português e do português para outros idiomas. É uma alternativa ao Google Tradutor para o desktop Linux, feita em **Python + GTK 4 + libadwaita**, que usa modelos de IA através do **OpenRouter** ou da **Maritaca AI** (modelos Sabiá, treinados para o português do Brasil).
 
 ## Interface minimalista e intuitiva (segue tema do sistema)
-<img width="951" height="1028" alt="satty-20261202-222105" src="https://github.com/user-attachments/assets/75004fe0-c640-48b3-bb31-5cea9b8d7990" />
+
+
+https://github.com/user-attachments/assets/5d89d9a8-0981-41e6-a425-0b71ab10a9a8
+
 
 
 ## Recursos
