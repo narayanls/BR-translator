@@ -50,12 +50,14 @@ from .translator import (  # noqa: F401
     chat_completion,
     clean_output,
     cli_main,
+    effective_temperature,
     is_portuguese,
     lang_name,
     lang_prompt_name,
     list_models,
     normalize_lang,
     request_from_config,
+    request_key,
     translate,
 )
 
@@ -65,6 +67,6 @@ __all__ = [
     "SECRET_KEYS", "SYSTEM_PROMPT", "TONE_IDS", "TONES", "VERSION", "ApiError", "Cancelled",
     "Config", "History", "Provider", "StreamParser", "TranslationRequest",
     "TranslationResult", "build_messages", "chat_completion", "clean_output",
-    "cli_main", "is_portuguese", "lang_name", "lang_prompt_name", "list_models",
-    "normalize_lang", "request_from_config", "translate",
+    "cli_main", "effective_temperature", "is_portuguese", "lang_name", "lang_prompt_name", "list_models",
+    "normalize_lang", "request_from_config", "request_key", "translate",
 ]

@@ -55,6 +55,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self._auto_source = 0
         self._suppress = False
         self._last_result = None
+        self._current_key = ""
         self._actions = {}
 
         self.src_codes = [core.AUTO] + [c for c, _n, _p in core.LANGUAGES]
@@ -395,11 +396,19 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self._maybe_auto(600)
 
     def _on_source_changed(self, buf):
-        n = buf.get_char_count()
-        self.src_placeholder.set_visible(n == 0)
-        self.count_label.set_text("1 caractere" if n == 1 else f"{n:,} caracteres".replace(",", "."))
+        self._update_counter()
         if not self._suppress:
             self._maybe_auto()
+
+    def _update_counter(self):
+        n = self.src_view.get_buffer().get_char_count()
+        self.src_placeholder.set_visible(n == 0)
+        self.count_label.set_text("1 caractere" if n == 1 else f"{n:,} caracteres".replace(",", "."))
+
+    def _cancel_auto(self):
+        if self._auto_source:
+            GLib.source_remove(self._auto_source)
+            self._auto_source = 0
 
     def _maybe_auto(self, delay=None):
         if not self.config.get("auto_translate") or self._suppress:
@@ -451,15 +460,53 @@ class TranslatorWindow(Adw.ApplicationWindow):
             self._request_id += 1
 
         req = core.request_from_config(text, cfg)
+        model = cfg.model(pid)
+        key = core.request_key(req, pid, model, core.effective_temperature(cfg, pid, model))
+
+        # Tradução automática nunca repete um pedido que já está no histórico
+        # (mesmo texto e mesmas opções): reaproveita sem gastar tokens. O botão
+        # Traduzir (quiet=False) sempre consulta a IA, para permitir refazer.
+        if quiet:
+            if self._busy and key == self._current_key:
+                return  # o mesmo pedido já está em andamento
+            cached = self.history.find(key)
+            if cached:
+                self._show_cached(cached, req)
+                return
+
         self._request_id += 1
         rid = self._request_id
+        self._current_key = key
         self._set_busy(True)
         self._set_output("")
         self.status_label.set_text(f"Traduzindo com {core.PROVIDERS[pid].name}…")
-        threading.Thread(target=self._worker, args=(rid, req, pid, cfg.model(pid)),
+        threading.Thread(target=self._worker, args=(rid, req, pid, model, key),
                          daemon=True).start()
 
-    def _worker(self, rid, req, pid, model):
+    def _show_cached(self, item, req):
+        """Mostra uma tradução do histórico no lugar de uma requisição nova."""
+        self._request_id += 1  # descarta respostas pendentes
+        self._set_busy(False)
+        self._set_output(item.get("translation", ""))
+        self._last_result = self._result_from_history(item)
+        target = item.get("target") or req.target
+        detected = item.get("detected")
+        parts = [f"{core.lang_name(detected)} (detectado)"] if req.source == core.AUTO and detected \
+            else ([core.lang_name(req.source)] if req.source != core.AUTO else [])
+        arrow = " → ".join(parts + [core.lang_name(target)])
+        self.status_label.set_text(f"{arrow} · do histórico, sem nova requisição")
+        self.status_label.set_tooltip_text(
+            "Esta tradução já tinha sido feita com o mesmo texto e as mesmas opções.\n"
+            "Clique em Traduzir para pedir uma nova versão à IA.")
+
+    @staticmethod
+    def _result_from_history(item):
+        return core.TranslationResult(
+            text=item.get("translation", ""), detected=item.get("detected"),
+            target_used=item.get("target") or "", provider=item.get("provider") or "",
+            model=item.get("model") or "", elapsed=0.0)
+
+    def _worker(self, rid, req, pid, model, key=""):
         def on_text(chunk, _parser):
             GLib.idle_add(self._on_chunk, rid, chunk)
 
@@ -475,7 +522,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
             traceback.print_exc()
             GLib.idle_add(self._on_error, rid, f"Erro inesperado: {exc}")
             return
-        GLib.idle_add(self._on_done, rid, req, result)
+        GLib.idle_add(self._on_done, rid, req, result, key)
 
     def _on_chunk(self, rid, chunk):
         if rid == self._request_id:
@@ -483,7 +530,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
             buf.insert(buf.get_end_iter(), chunk)
         return GLib.SOURCE_REMOVE
 
-    def _on_done(self, rid, req, result):
+    def _on_done(self, rid, req, result, key=""):
         if rid != self._request_id:
             return GLib.SOURCE_REMOVE
         self._set_busy(False)
@@ -511,7 +558,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
         if self.config.get("history_enabled", True):
             self.history.add(provider=result.provider, model=result.model, source=req.source,
                              detected=result.detected, target=result.target_used,
-                             text=req.text, translation=result.text)
+                             text=req.text, translation=result.text, key=key)
         return GLib.SOURCE_REMOVE
 
     def _on_error(self, rid, message):
@@ -558,7 +605,8 @@ class TranslatorWindow(Adw.ApplicationWindow):
             self.src_view.get_buffer().set_text(text)
         finally:
             self._suppress = False
-        self._on_source_changed(self.src_view.get_buffer())
+        self._cancel_auto()  # a tradução (se pedida) sai logo abaixo, uma vez só
+        self._update_counter()
         if translate:
             self.start_translation()
 
@@ -597,7 +645,12 @@ class TranslatorWindow(Adw.ApplicationWindow):
         cfg.save()
         self._last_result = None
         self.status_label.set_text("")
-        self._on_source_changed(self.src_view.get_buffer())
+        if out_text.strip():
+            # Os textos só trocaram de lugar: a "tradução" já está pronta.
+            self._cancel_auto()
+            self._update_counter()
+        else:
+            self._on_source_changed(self.src_view.get_buffer())
 
     def copy_source(self):
         text = buffer_text(self.src_view.get_buffer()).strip()
@@ -745,6 +798,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
     def _on_history_activated(self, _lb, row):
         item = row.item
         self.cancel_translation()
+        self._cancel_auto()
         self._suppress = True
         try:
             self.set_languages(item.get("source"), item.get("target"))
@@ -752,8 +806,15 @@ class TranslatorWindow(Adw.ApplicationWindow):
             self._set_output(item.get("translation", ""))
         finally:
             self._suppress = False
-        self._on_lang_changed(None, None)
-        self._on_source_changed(self.src_view.get_buffer())
-        self.status_label.set_text("Restaurado do histórico")
-        self._last_result = None
+        # Grava os idiomas e atualiza o contador SEM agendar tradução: o
+        # resultado já está na tela, e uma nova requisição custaria tokens.
+        s, t = self.src_dd.get_selected(), self.tgt_dd.get_selected()
+        if s != INVALID_POS and t != INVALID_POS:
+            self.config["source_lang"] = self.src_codes[s]
+            self.config["target_lang"] = self.tgt_codes[t]
+            self.config.save()
+        self._update_counter()
+        self.status_label.set_text("Restaurado do histórico · sem nova requisição")
+        self.status_label.set_tooltip_text("Clique em Traduzir para pedir uma nova versão à IA.")
+        self._last_result = self._result_from_history(item)
         self.history_popover.popdown()

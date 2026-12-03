@@ -13,6 +13,7 @@ Licença: GPL-3.0-or-later
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -374,15 +375,44 @@ class History:
         except (OSError, ValueError):
             self.items = []
 
+    MAX_KEYS = 20
+
     def add(self, **entry) -> None:
         entry.setdefault("ts", time.time())
-        # Evita duplicar a mesma tradução consecutiva.
+        key = entry.get("key")
+        # A mesma tradução consecutiva não vira outra linha no histórico, mas a
+        # chave do pedido (opções diferentes, mesmo resultado) é guardada nela,
+        # para a tradução automática reaproveitar depois.
         if self.items and all(self.items[0].get(k) == entry.get(k)
                               for k in ("text", "translation", "target")):
+            top = self.items[0]
+            keys = self._keys(top)
+            if key and key not in keys:
+                top["keys"] = (keys + [key])[-self.MAX_KEYS:]
+                self.save()
             return
+        if key:
+            entry["keys"] = [key]
         self.items.insert(0, entry)
         del self.items[self.limit:]
         self.save()
+
+    @staticmethod
+    def _keys(item: dict) -> list:
+        keys = list(item.get("keys") or [])
+        if item.get("key") and item["key"] not in keys:
+            keys.insert(0, item["key"])
+        return keys
+
+    def find(self, key: str) -> Optional[dict]:
+        """Tradução já feita com exatamente o mesmo texto e as mesmas opções
+        (veja request_key), para reaproveitar sem gastar outra requisição."""
+        if not key:
+            return None
+        for item in self.items:
+            if item.get("translation") and key in self._keys(item):
+                return item
+        return None
 
     def clear(self) -> None:
         self.items = []
@@ -783,9 +813,7 @@ def translate(req: TranslationRequest, config: Config,
         if out and on_text:
             on_text(out, parser)
 
-    # Alguns modelos só aceitam uma temperatura (ex.: S5 da Maritaca = 1).
-    fixed = config.catalog.fixed_temperature(provider_id, model)
-    temperature = fixed if fixed is not None else float(config.get("temperature", 0.2))
+    temperature = effective_temperature(config, provider_id, model)
 
     chat_completion(
         provider_id, config.api_key(provider_id), model, build_messages(req),
@@ -814,6 +842,22 @@ def translate(req: TranslationRequest, config: Config,
         target_used=target_used, provider=provider_id, model=model,
         elapsed=time.monotonic() - started,
     )
+
+
+def effective_temperature(config: Config, provider_id: str, model: str) -> float:
+    """Temperatura enviada à API: alguns modelos só aceitam uma (ex.: S5 = 1)."""
+    fixed = config.catalog.fixed_temperature(provider_id, model)
+    return fixed if fixed is not None else float(config.get("temperature", 0.2))
+
+
+def request_key(req: TranslationRequest, provider_id: str, model: str,
+                temperature: float) -> str:
+    """Identifica um pedido de tradução: mesmo texto + mesmas opções = mesma chave.
+    Guardada no histórico para não repetir requisições pagas sem necessidade."""
+    data = [provider_id, (model or "").casefold(), req.source, req.target, req.secondary,
+            req.pt_variant, req.tone, req.custom_instructions.strip(),
+            round(float(temperature), 2), req.text]
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode("utf-8")).hexdigest()[:32]
 
 
 def request_from_config(text: str, config: Config, source: Optional[str] = None,
@@ -972,7 +1016,9 @@ def cli_main(argv: Optional[list[str]] = None) -> int:
         History(limit=int(config.get("history_limit", 200))).add(
             provider=result.provider, model=result.model, source=req.source,
             detected=result.detected, target=result.target_used,
-            text=text, translation=result.text)
+            text=text, translation=result.text,
+            key=request_key(req, result.provider, result.model,
+                            effective_temperature(config, result.provider, result.model)))
     return 0
 
 
