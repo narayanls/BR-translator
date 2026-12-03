@@ -28,13 +28,78 @@ CSS = """
 """
 
 
+# -- transparência do fundo ----------------------------------------------------
+OPACITY_MIN = 50   # abaixo disso a janela some no papel de parede
+OPACITY_MAX = 100
+
+# Só o fundo da janela principal (classe br-window) fica translúcido. Menus e
+# popovers são superfícies próprias e diálogos têm fundo próprio.
+#
+# No Adwaita, balões e botões usam cores semitransparentes (um "véu" sobre o
+# fundo), que deixariam o papel de parede aparecer:
+# - balões (.br-pane): base sólida + cor do card por cima, no próprio widget;
+# - seletores e botão de inverter (.br-solid): a cor opaca equivalente ao véu
+#   do Adwaita (10%, 15% ao passar o mouse, 30% pressionado). Fica no próprio
+#   botão, então o arredondamento é sempre o do tema, sem rebarbas nos cantos.
+OPACITY_CSS = """
+window.br-window.background { background-color: alpha(@window_bg_color, %(alpha).2f); }
+window.br-window .card.br-pane {
+  background-color: @window_bg_color;
+  background-image: linear-gradient(@card_bg_color, @card_bg_color);
+}
+window.br-window dropdown.br-solid > button,
+window.br-window button.br-solid {
+  background-color: mix(@window_bg_color, @window_fg_color, 0.10);
+}
+window.br-window dropdown.br-solid > button:hover,
+window.br-window button.br-solid:hover {
+  background-color: mix(@window_bg_color, @window_fg_color, 0.15);
+}
+window.br-window dropdown.br-solid > button:active,
+window.br-window dropdown.br-solid > button:checked,
+window.br-window button.br-solid:active {
+  background-color: mix(@window_bg_color, @window_fg_color, 0.30);
+}
+window.br-window banner { background-color: @window_bg_color; }
+"""
+
+_opacity_provider = None
+
+
+def _load_css_string(provider: Gtk.CssProvider, css: str) -> None:
+    if hasattr(provider, "load_from_string"):  # GTK >= 4.12
+        provider.load_from_string(css)
+    else:
+        provider.load_from_data(css, -1)
+
+
+def normalize_opacity(value) -> int:
+    """Converte o valor salvo em porcentagem inteira entre 50 e 100."""
+    try:
+        value = int(round(float(value)))
+    except (TypeError, ValueError):
+        return OPACITY_MAX
+    return max(OPACITY_MIN, min(OPACITY_MAX, value))
+
+
+def apply_window_opacity(percent) -> None:
+    """Aplica (ou remove, em 100%) a transparência do fundo da janela.
+    Pode ser chamada várias vezes: usada também na pré-visualização."""
+    global _opacity_provider
+    if _opacity_provider is None:
+        _opacity_provider = Gtk.CssProvider()
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), _opacity_provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    percent = normalize_opacity(percent)
+    css = "" if percent >= OPACITY_MAX else OPACITY_CSS % {"alpha": percent / 100}
+    _load_css_string(_opacity_provider, css)
+
+
 def load_css() -> None:
     """Aplica o CSS do app em toda a tela."""
     provider = Gtk.CssProvider()
-    if hasattr(provider, "load_from_string"):  # GTK >= 4.12
-        provider.load_from_string(CSS)
-    else:
-        provider.load_from_data(CSS, -1)
+    _load_css_string(provider, CSS)
     Gtk.StyleContext.add_provider_for_display(
         Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 

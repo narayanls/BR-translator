@@ -22,6 +22,7 @@ from .updates import UpdateManager  # noqa: E402
 from .utils import (  # noqa: E402
     INVALID_POS,
     SWAP_ICON,
+    apply_window_opacity,
     buffer_text,
     icon_button,
     make_dropdown,
@@ -49,6 +50,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self.history = app.history
         self.set_default_size(int(self.config["window_width"]), int(self.config["window_height"]))
         self.set_size_request(420, 420)
+        self.add_css_class("br-window")  # alvo da transparência do fundo (ui/utils.py)
 
         self._request_id = 0
         self._busy = False
@@ -108,6 +110,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self.src_dd = make_dropdown([core.lang_name(c) for c in self.src_codes],
                                     "Idioma de origem", searchable=True)
         self.src_dd.set_hexpand(True)
+        self.src_dd.add_css_class("br-solid")
         self.src_dd.connect("notify::selected", self._on_lang_changed)
 
         theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
@@ -116,10 +119,12 @@ class TranslatorWindow(Adw.ApplicationWindow):
         else:
             self.swap_btn = Gtk.Button(label="⇄", tooltip_text="Inverter idiomas (Ctrl+Shift+S)")
         self.swap_btn.set_action_name("win.swap")
+        self.swap_btn.add_css_class("br-solid")  # opaco mesmo com o fundo translúcido
 
         self.tgt_dd = make_dropdown([core.lang_name(c) for c in self.tgt_codes],
                                     "Idioma de destino", searchable=True)
         self.tgt_dd.set_hexpand(True)
+        self.tgt_dd.add_css_class("br-solid")
         self.tgt_dd.connect("notify::selected", self._on_lang_changed)
 
         langbar.append(self.src_dd)
@@ -210,6 +215,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
         tone_label = Gtk.Label(label="Tom")
         tone_label.add_css_class("dim-label")
         self.tone_dd = make_dropdown([t[1] for t in core.TONES], "Tom da tradução")
+        self.tone_dd.add_css_class("br-solid")
         self.tone_dd.connect("notify::selected", self._on_tone_changed)
         tone_box.append(tone_label)
         tone_box.append(self.tone_dd)
@@ -262,6 +268,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
     def _make_text_pane(self, placeholder):
         pane = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         pane.add_css_class("card")
+        pane.add_css_class("br-pane")
         view = Gtk.TextView(wrap_mode=Gtk.WrapMode.WORD_CHAR, accepts_tab=False,
                             left_margin=14, right_margin=14, top_margin=12, bottom_margin=12)
         view.add_css_class("br-text")
@@ -315,6 +322,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
             self._suppress = False
         self.model_selector.update_label()
         self._update_temperature_lock()
+        apply_window_opacity(cfg.get("window_opacity", 100))
 
     TEMP_TOOLTIP = "Baixa: tradução mais fiel e previsível.\nAlta: mais livre e criativa."
 

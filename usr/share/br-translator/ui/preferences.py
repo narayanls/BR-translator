@@ -23,7 +23,15 @@ import core  # noqa: E402
 from core import secret_store, updater  # noqa: E402
 
 from .model_updates import format_refreshed  # noqa: E402
-from .utils import new_alert, open_uri, present_alert  # noqa: E402
+from .utils import (  # noqa: E402
+    OPACITY_MAX,
+    OPACITY_MIN,
+    apply_window_opacity,
+    new_alert,
+    normalize_opacity,
+    open_uri,
+    present_alert,
+)
 
 _HAS_DIALOG = hasattr(Adw, "Dialog")  # libadwaita >= 1.5
 _Base = Adw.Dialog if _HAS_DIALOG else Adw.Window
@@ -59,6 +67,7 @@ class PreferencesDialog(_Base):
 
         page = Adw.PreferencesPage()
         page.add(self._translation_group())
+        page.add(self._appearance_group())
         for pid in core.PROVIDER_IDS:
             page.add(self._provider_group(pid))
         page.add(self._history_group())
@@ -140,6 +149,9 @@ class PreferencesDialog(_Base):
 
     def _force_close(self):
         self._closing = True
+        # Desfaz a pré-visualização se a mudança foi descartada (após salvar,
+        # a configuração já tem o valor novo e nada muda).
+        apply_window_opacity(self.cfg.get("window_opacity", OPACITY_MAX))
         if _HAS_DIALOG:
             self.force_close()
         else:
@@ -225,6 +237,36 @@ class PreferencesDialog(_Base):
         extra.set_text(cfg.get("custom_instructions", ""))
         extra.connect("changed", lambda r: self._set("custom_instructions", r.get_text()))
         group.add(extra)
+        return group
+
+    def _appearance_group(self):
+        group = Adw.PreferencesGroup(
+            title="Aparência",
+            description="A transparência depende do compositor do sistema "
+                        "(Wayland, KWin, Mutter e outros).")
+        row = Adw.ActionRow(title="Opacidade do fundo",
+                            subtitle="Só o fundo da janela; balões de texto e menus "
+                                     "continuam sólidos")
+        adj = Gtk.Adjustment(value=normalize_opacity(self.cfg.get("window_opacity")),
+                             lower=OPACITY_MIN, upper=OPACITY_MAX,
+                             step_increment=1, page_increment=5)
+        scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj,
+                          digits=0, draw_value=True, value_pos=Gtk.PositionType.RIGHT,
+                          valign=Gtk.Align.CENTER)
+        scale.set_size_request(220, -1)
+        scale.set_round_digits(0)
+        scale.add_mark(OPACITY_MAX, Gtk.PositionType.BOTTOM, None)
+        if hasattr(scale, "set_format_value_func"):
+            scale.set_format_value_func(lambda _s, value, *_a: f"{int(round(value))}%")
+
+        def on_change(s):
+            value = normalize_opacity(s.get_value())
+            self._set("window_opacity", value)
+            apply_window_opacity(value)  # pré-visualização na janela principal
+
+        scale.connect("value-changed", on_change)
+        row.add_suffix(scale)
+        group.add(row)
         return group
 
     def _provider_group(self, pid):

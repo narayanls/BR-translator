@@ -223,6 +223,7 @@ DEFAULTS: dict = {
     "history_limit": 200,
     "window_width": 1000,
     "window_height": 620,
+    "window_opacity": 100,         # opacidade do fundo da janela, em % (50 a 100)
     "recent_models": [],           # "provedor:modelo" usados recentemente (seletor)
     # Atualizações
     "check_updates": True,         # verificar ao abrir o app
