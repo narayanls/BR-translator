@@ -1,15 +1,31 @@
 [Desktop Entry]
-Name=
-Comment=
-Keywords=
-Exec=
-TryExec=
+Name=BR-translator
+GenericName=AI Translator
+GenericName[pt_BR]=Tradutor com IA
+GenericName[pt_PT]=Tradutor com IA
+Comment=Translate text with AI to and from Portuguese
+Comment[pt_BR]=Traduza textos com IA para o português e do português para outros idiomas
+Comment[pt_PT]=Traduza textos com IA para o português e do português para outros idiomas
+Keywords=translate;translator;translation;language;AI;openrouter;maritaca;tradutor;tradução;traduzir;idioma;IA;
+Keywords[pt_BR]=tradutor;tradução;traduzir;idioma;inglês;espanhol;IA;openrouter;maritaca;sabiá;translate;translator;
+Exec=br-translator
+TryExec=br-translator
 Terminal=false
-Icon=
-Type=
-Categories=
-MimeType=
-StartupNotify=false
-StartupWMClass=
-OnlyShowIn=
-Actions=
+Icon=io.github.narayanls.br-translator
+Type=Application
+Categories=Utility;TextTools;
+StartupNotify=true
+StartupWMClass=io.github.narayanls.br-translator
+Actions=translate-selection;translate-clipboard;
+
+[Desktop Action translate-selection]
+Name=Translate selected text
+Name[pt_BR]=Traduzir texto selecionado
+Name[pt_PT]=Traduzir texto selecionado
+Exec=br-translator --selection
+
+[Desktop Action translate-clipboard]
+Name=Translate clipboard
+Name[pt_BR]=Traduzir área de transferência
+Name[pt_PT]=Traduzir área de transferência
+Exec=br-translator --clipboard
