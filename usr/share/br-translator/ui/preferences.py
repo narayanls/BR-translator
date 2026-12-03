@@ -27,6 +27,7 @@ import core  # noqa: E402
 from core import secret_store, tts, updater  # noqa: E402
 
 from .model_updates import format_refreshed  # noqa: E402
+from .speech import show_install_help  # noqa: E402
 from .utils import (  # noqa: E402
     OPACITY_MAX,
     OPACITY_MIN,
@@ -290,7 +291,7 @@ class PreferencesDialog(_Base):
         self.piper_row = Adw.ActionRow(title="Piper", subtitle="Procurando…")
         self.piper_help = Gtk.Button(label="Como instalar", valign=Gtk.Align.CENTER,
                                      visible=False)
-        self.piper_help.connect("clicked", lambda _b: open_uri(self.win, tts.HELP_URL))
+        self.piper_help.connect("clicked", lambda _b: show_install_help(self))
         self.piper_row.add_suffix(self.piper_help)
         group.add(self.piper_row)
 
@@ -365,7 +366,9 @@ class PreferencesDialog(_Base):
         def show(info, player):
             if info is None:
                 where = f" em “{path}”" if path else ""
-                self.piper_row.set_subtitle(f"Não encontrado{where}: instale o piper-tts")
+                self.piper_row.set_subtitle(
+                    f"Não encontrado{where}: instale pelo AUR piper-tts, piper-tts-bin "
+                    "ou piper-tts-git")
                 self.piper_help.set_visible(True)
             elif player is None:
                 self.piper_row.set_subtitle(f"{info.display} · nenhum tocador de áudio "

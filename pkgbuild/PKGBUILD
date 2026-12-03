@@ -7,7 +7,6 @@ depends=(
     'python-gobject'
     'gtk4'
     'libadwaita'
-    'piper-tts'
 )
 #makedepends=('')
 optdepends=(
@@ -16,16 +15,30 @@ optdepends=(
     'xclip: traduzir o texto selecionado no X11'
     'xsel: alternativa ao xclip no X11'
     'libnotify: avisos quando o lançador falha fora do terminal'
+    'piper-tts: leitura em voz alta local; instale UM destes do AUR: piper-tts, piper-tts-bin ou piper-tts-git'
     'libpulse: tocar a leitura em voz alta com o paplay (PipeWire ou PulseAudio)'
     'alsa-utils: alternativa para tocar a leitura em voz alta (aplay)'
 )
 #conflicts=('')
 #provides=('')
 #replaces=('')
-# A versão vem do VERSION em usr/share/br-translator/core/translator.py
-# (função pkgver() abaixo): é o único lugar para alterar a cada lançamento.
-# O makepkg atualiza esta linha sozinho depois de ler o VERSION.
-pkgver=1.0.0
+# A versão vem SEMPRE do VERSION em usr/share/br-translator/core/translator.py:
+# é o único lugar para alterar a cada lançamento.
+#  - Aqui em cima ela é lida da cópia local do repositório (este PKGBUILD fica
+#    em pkgbuild/, ao lado de usr/). Assim quem só lê o PKGBUILD (scripts,
+#    makepkg --printsrcinfo) já vê a versão certa.
+#  - A função pkgver() relê o VERSION do código baixado do GitHub, que é o que
+#    entra no pacote. Se as duas forem diferentes (VERSION alterado e ainda sem
+#    push), o makepkg grava a do GitHub na linha pkgver= abaixo.
+#  - Fora do repositório (PKGBUILD copiado sozinho) começa em 0 e a pkgver()
+#    corrige depois de baixar o código.
+_br_version() {
+    sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "$1" 2>/dev/null | head -n 1
+}
+_br_here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
+_br_ver="$(_br_version "${_br_here}/../usr/share/br-translator/core/translator.py")"
+# Sem espaços nesta linha: o makepkg a reescreve com a versão da pkgver().
+pkgver=${_br_ver:-0}
 # Suba o pkgrel só para corrigir o empacotamento sem mudar o app; volte a 1
 # quando o VERSION mudar.
 pkgrel=1
@@ -45,7 +58,7 @@ fi
 pkgver() {
     cd "${srcdir}/${pkgname}"
     local version
-    version=$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' usr/share/br-translator/core/translator.py)
+    version=$(_br_version usr/share/br-translator/core/translator.py)
     # pkgver não aceita hífen nem espaço (ex.: use 0.2.0 ou 0.2.0rc1)
     if [[ ! "$version" =~ ^[0-9A-Za-z.+_]+$ ]]; then
         echo "VERSION inválido ou não encontrado em core/translator.py: '${version}'" >&2

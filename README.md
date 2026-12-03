@@ -20,6 +20,7 @@ Tradutor com inteligência artificial focado no **português**: traduz de qualqu
 - Preserva quebras de linha, Markdown, HTML, código, URLs e variáveis como `{nome}` e `%s`.
 - Tradução automática ao digitar (opcional).
 - **Histórico local** das traduções.
+- **Leitura em voz alta local** com o [Piper](https://github.com/OHF-Voice/piper1-gpl) (opcional): botão **Ouvir** no texto original e na tradução, na voz do idioma de cada texto, sem enviar nada para a internet.
 - **Chaves de API protegidas** em um arquivo separado (`secrets.json`, permissão `600`).
 - **Atualização automática**: verifica a última versão no GitHub, baixa e instala o pacote certo para o seu sistema.
 - **Traduzir o texto selecionado** em qualquer programa com um atalho de teclado.
@@ -40,6 +41,11 @@ Opcionais, para traduzir o texto selecionado:
 
 - Wayland: `wl-clipboard`
 - X11: `xclip` ou `xsel`
+
+Opcionais, para ouvir os textos (veja [Leitura em voz alta](#leitura-em-voz-alta)):
+
+- Piper: **um** destes pacotes do AUR: `piper-tts`, `piper-tts-bin` ou `piper-tts-git` (fora do Arch: `pipx install piper-tts`)
+- Tocador de áudio: `paplay` (`libpulse` no Arch, `pulseaudio-utils` no Debian/Ubuntu), `pw-cat` (PipeWire) ou `aplay` (`alsa-utils`)
 
 Você também precisa de uma **chave de API** de pelo menos um provedor:
 
@@ -107,8 +113,8 @@ A janela principal fica assim:
 
 - **Cabeçalho:** seletor de modelo, histórico e menu.
 - **Idiomas:** origem (ou "Detectar idioma"), botão de inverter e destino.
-- **Texto original:** contador de caracteres e os botões Limpar e Copiar.
-- **Tradução:** idioma detectado, tempo da tradução e o botão Copiar.
+- **Texto original:** contador de caracteres e os botões Ouvir, Limpar e Copiar.
+- **Tradução:** idioma detectado, tempo da tradução e os botões Ouvir e Copiar.
 - **Abaixo dos textos:** **Tom** (padrão, formal, informal, técnico), o botão **Traduzir** e a **Temperatura** (baixa = mais fiel; alta = mais livre).
 
 
@@ -146,8 +152,10 @@ Ao atualizar, o app baixa o pacote certo para o sistema e instala.
 | Atalho | Ação |
 |---|---|
 | `Ctrl + Enter` | Traduzir |
-| `Esc` | Cancelar a tradução em andamento |
+| `Esc` | Cancelar a tradução em andamento ou parar a leitura |
 | `Ctrl + Shift + S` | Inverter idiomas e textos |
+| `Ctrl + Shift + O` | Ouvir o texto original |
+| `Ctrl + Shift + T` | Ouvir a tradução |
 | `Ctrl + Shift + C` | Copiar a tradução |
 | `Ctrl + L` | Limpar os textos |
 | `Ctrl + H` | Histórico |
@@ -198,6 +206,36 @@ br-translator --cli --atualizar-modelos             # atualiza recomendações e
 
 Opções do modo terminal: `-f/--de`, `-t/--para`, `-p/--provedor`, `-m/--modelo`, `--tom`, `--sem-stream`, `-v/--verbose`, `--listar-idiomas`, `--listar-modelos` e `--atualizar-modelos`.
 
+## Leitura em voz alta
+
+Os botões **Ouvir**, na parte de baixo de cada balão, leem o texto original e a tradução com o **Piper**, um sintetizador de voz neural que roda no próprio computador: o texto não sai da sua máquina. Enquanto lê, o botão vira **Parar**; `Esc`, ouvir o outro balão ou mudar o texto também interrompem a leitura. O Piper é opcional: sem ele, o resto do app funciona normalmente.
+
+**1. Instale o Piper.** Ele não está nos repositórios oficiais do Arch; instale **um** destes pacotes do AUR (qualquer um serve):
+
+| Pacote AUR | O que é |
+|---|---|
+| `piper-tts` | versão atual do Piper ([piper1-gpl](https://github.com/OHF-Voice/piper1-gpl)) |
+| `piper-tts-bin` | binário antigo em C++ ([rhasspy/piper](https://github.com/rhasspy/piper)), já compilado |
+| `piper-tts-git` | compilado direto do repositório git |
+
+```bash
+yay -S piper-tts
+# se o build falhar nos testes:
+yay -S piper-tts --mflags "--nocheck"
+```
+
+Fora do Arch: `pipx install piper-tts`.
+
+Como em todo pacote do AUR, confira o PKGBUILD antes de instalar. O app encontra o Piper sozinho (`piper-tts`, `piper`, `/usr/lib/piper/piper`, `~/.local/bin/piper` ou `python3 -m piper`) e ignora o configurador de mouses que também se chama `piper` (libratbag). Se ele estiver em outro lugar, informe o caminho em **Preferências → Leitura em voz alta**.
+
+**2. Tenha uma voz para o idioma.** Ao clicar em Ouvir num idioma sem voz instalada, o app oferece **Baixar voz**: ele escolhe uma voz recomendada no [repositório oficial de vozes do Piper](https://huggingface.co/rhasspy/piper-voices) (para o português do Brasil, `pt_BR-faber-medium`) e salva em `~/.local/share/br-translator/voices`. Também dá para baixar em **Preferências → Leitura em voz alta → Baixar uma voz**. Vozes instaladas por outros meios também são encontradas (`~/.local/share/piper/voices`, `/usr/share/piper-voices` ou uma pasta extra escolhida nas Preferências).
+
+Com o `piper-tts-bin` (Piper antigo), as vozes atuais trazem alguns fonemas que ele não aceita; o app usa automaticamente uma cópia ajustada da configuração da voz em `~/.cache/br-translator/piper-legacy`.
+
+**Idioma lido:** a tradução usa o idioma de destino; o original usa o idioma de origem ou, com "Detectar idioma", o idioma detectado na última tradução daquele texto (antes de traduzir, o app dá um palpite pelo próprio texto). Nas Preferências ficam a voz preferida de cada idioma e a velocidade da fala.
+
+**Diagnóstico:** rodando pelo terminal, cada leitura mostra linhas `[BR-translator] tts:` com o comando do Piper e do tocador, as mensagens dos dois e o código de saída. Com `BR_TRANSLATOR_DEBUG=1 br-translator` o Piper também roda em modo detalhado. Na janela, o aviso de erro tem o botão **Detalhes** com o texto completo.
+
 ## Como funciona
 
 As duas APIs seguem o formato de *chat completions* da OpenAI, então o BR-translator usa só a biblioteca padrão do Python (`urllib`), sem dependências extras:
@@ -216,6 +254,8 @@ O prompt pede ao modelo que traduza apenas o texto entre `<text>` e `</text>`, s
 - **`--selection` não pega o texto**: instale `wl-clipboard` (Wayland) ou `xclip` (X11).
 - **Atualização falha com "Autenticação cancelada"**: a janela de senha do sistema foi fechada; tente de novo pelo menu.
 - **"Limite de requisições do GitHub atingido"**: a API pública permite 60 consultas por hora por IP; espere o horário indicado ou defina a variável `GITHUB_TOKEN`.
+- **"Piper não encontrado"**: instale um dos pacotes do AUR (`piper-tts`, `piper-tts-bin` ou `piper-tts-git`) ou informe o caminho do programa em Preferências → Leitura em voz alta.
+- **Ouvir não funciona**: rode `br-translator` pelo terminal e veja as linhas `tts:`, ou use **Detalhes → Copiar** no aviso de erro.
 - **Erro ao carregar GTK**: instale os pacotes da seção [Requisitos](#requisitos). O modo `--cli` funciona mesmo sem GTK.
 
 ## Licença

@@ -20,12 +20,12 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, GLib, Gtk, Pango  # noqa: E402
 
 import core  # noqa: E402
 from core import tts  # noqa: E402
 
-from .utils import new_alert, open_uri, present_alert  # noqa: E402
+from .utils import new_alert, present_alert  # noqa: E402
 
 ICON_LISTEN = "audio-volume-high-symbolic"
 ICON_STOP = "media-playback-stop-symbolic"
@@ -131,12 +131,16 @@ class SpeechController:
         return GLib.SOURCE_REMOVE
 
     def _show_error(self, error: tts.TtsError):
-        message = str(error)
-        if getattr(error, "kind", "") == "piper":
-            self.win.toast(message, timeout=10,
-                           on_click=("Como instalar", lambda: open_uri(self.win, tts.HELP_URL)))
-        else:
-            self.win.toast(message, timeout=8)
+        """Aviso curto na janela; o texto completo fica em "Detalhes" (e no terminal)."""
+        kind = getattr(error, "kind", "")
+        if kind == "piper-missing":
+            self.win.toast(str(error), timeout=10,
+                           on_click=("Como instalar", lambda: show_install_help(self.win)))
+            return
+        short = {"piper": "O Piper não conseguiu gerar o áudio",
+                 "player": "O tocador de áudio falhou"}.get(kind, str(error))
+        self.win.toast(short, timeout=12,
+                       on_click=("Detalhes", lambda: show_error_details(self.win, error)))
 
     # -- vozes ---------------------------------------------------------------
     def _offer_download(self, lang: str, pane: str):
@@ -154,6 +158,57 @@ class SpeechController:
 
     def _download_finished(self):
         self._download = None
+
+
+def show_error_details(parent, error: tts.TtsError):
+    """Diálogo com a mensagem completa do erro, selecionável e com botão Copiar."""
+    message = str(error)
+    details = getattr(error, "details", "") or ""
+    full = f"{message}\n\n{details}".strip()
+
+    label = Gtk.Label(label=details or message, xalign=0, yalign=0, selectable=True,
+                      wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                      margin_top=6, margin_bottom=6, margin_start=8, margin_end=8)
+    label.add_css_class("monospace")
+    scrolled = Gtk.ScrolledWindow(child=label, min_content_height=220, max_content_height=420,
+                                  min_content_width=520, propagate_natural_height=True)
+    scrolled.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+    scrolled.add_css_class("card")
+
+    dialog = new_alert(parent, "Erro na leitura em voz alta", message)
+    dialog.set_extra_child(scrolled)
+    dialog.add_response("copy", "Copiar")
+    dialog.add_response("close", "Fechar")
+    dialog.set_default_response("close")
+    dialog.set_close_response("close")
+
+    def on_response(_d, response):
+        if response == "copy":
+            parent.get_clipboard().set(full)
+            if hasattr(parent, "toast"):
+                parent.toast("Detalhes do erro copiados")
+
+    dialog.connect("response", on_response)
+    present_alert(dialog, parent)
+
+
+def show_install_help(parent):
+    """Como instalar o Piper (pacotes do AUR), com botão para copiar o comando."""
+    dialog = new_alert(parent, "Instalar o Piper", tts.PIPER_INSTALL_HELP)
+    dialog.add_response("copy", "Copiar comando")
+    dialog.add_response("close", "Fechar")
+    dialog.set_default_response("close")
+    dialog.set_close_response("close")
+
+    def on_response(_d, response):
+        if response == "copy":
+            parent.get_clipboard().set("yay -S piper-tts")
+            toast_owner = parent if hasattr(parent, "toast") else getattr(parent, "win", None)
+            if toast_owner is not None:
+                toast_owner.toast("Comando copiado: yay -S piper-tts")
+
+    dialog.connect("response", on_response)
+    present_alert(dialog, parent)
 
 
 class _VoiceDownload:

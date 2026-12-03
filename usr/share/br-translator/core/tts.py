@@ -19,10 +19,18 @@ O Piper é chamado com --output-raw: o áudio sai em PCM 16 bits mono, frase a
 frase, e vai direto para o tocador. Assim a leitura começa logo, mesmo em
 textos longos, e o modelo é carregado uma vez só.
 
+Diagnóstico: tudo o que acontece na leitura aparece no terminal com o prefixo
+"[BR-translator] tts:" (comando do Piper, tocador, mensagens dos dois e o
+código de saída). Com BR_TRANSLATOR_DEBUG=1 o Piper roda com --debug.
+
 Funciona com as duas linhas do Piper:
 - piper1-gpl (pip install piper-tts, AUR piper-tts): comando `piper` ou
   `python3 -m piper`;
 - rhasspy/piper (binário C++ antigo, AUR piper-tts-bin): `piper` ou `piper-tts`.
+  As vozes atuais do repositório oficial trazem fonemas de vários caracteres
+  ("aɪ"…) que esse Piper não aceita (aborta com "Phonemes must be one
+  codepoint"): para ele, o app usa uma cópia da configuração da voz sem essas
+  entradas, guardada em ~/.cache/br-translator/piper-legacy.
 
 Licença: GPL-3.0-or-later
 """
@@ -34,6 +42,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -53,12 +62,31 @@ from .translator import APP_NAME, DATA_DIR, REPO_URL, VERSION
 USER_AGENT = f"{APP_NAME}/{VERSION} (+{REPO_URL})"
 
 VOICES_DIR = DATA_DIR / "voices"  # vozes baixadas pelo próprio app
+# Cópias das configurações de voz ajustadas para o Piper antigo (C++).
+_CACHE_HOME = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+LEGACY_CONFIG_DIR = _CACHE_HOME / "br-translator" / "piper-legacy"
 PIPER_VOICES_REPO = "https://huggingface.co/rhasspy/piper-voices"
 PIPER_VOICES_BASE = f"{PIPER_VOICES_REPO}/resolve/main/"
 VOICES_INDEX_URL = PIPER_VOICES_BASE + "voices.json"
 VOICES_INDEX_MAX_AGE = 7 * 24 * 3600
 PIPER_HOME = "https://github.com/OHF-Voice/piper1-gpl"
 HELP_URL = f"{REPO_URL}#leitura-em-voz-alta"
+# O Piper não está nos repositórios oficiais do Arch: só no AUR.
+PIPER_AUR_PACKAGES = (
+    ("piper-tts", "versão atual do Piper (piper1-gpl)"),
+    ("piper-tts-bin", "binário antigo em C++, já compilado"),
+    ("piper-tts-git", "compilado direto do repositório git"),
+)
+PIPER_INSTALL_HELP = (
+    "O Piper não vem nos repositórios oficiais do Arch. Instale UM destes "
+    "pacotes do AUR (qualquer um serve):\n\n"
+    + "\n".join(f"  • {name}: {desc}" for name, desc in PIPER_AUR_PACKAGES)
+    + "\n\nExemplo:\n  yay -S piper-tts\n"
+    "  (se o build falhar nos testes: yay -S piper-tts --mflags \"--nocheck\")\n\n"
+    "Em outras distribuições: pipx install piper-tts\n\n"
+    "Depois é só clicar em Ouvir de novo. Se o Piper estiver em outro lugar, "
+    "informe o caminho em Preferências → Leitura em voz alta."
+)
 
 SPEED_MIN, SPEED_MAX, SPEED_DEFAULT = 0.5, 2.0, 1.0
 
@@ -105,11 +133,46 @@ MIN_MODEL_BYTES = 1_000_000  # menor que isso é um ponteiro do git-lfs, não um
 
 
 class TtsError(Exception):
-    """Falha na leitura em voz alta, com mensagem pronta para o usuário."""
+    """Falha na leitura em voz alta.
 
-    def __init__(self, message: str, kind: str = "error"):
+    message: frase curta para o aviso da janela;
+    details: texto completo para o diálogo "Detalhes" e o terminal (comando,
+             código de saída e mensagens do Piper e do tocador)."""
+
+    def __init__(self, message: str, kind: str = "error", details: str = ""):
         super().__init__(message)
-        self.kind = kind  # "piper", "player", "voice", "download" ou "error"
+        self.kind = kind  # "piper-missing", "piper", "player", "voice", "download" ou "error"
+        self.details = details
+
+
+DEBUG = os.environ.get("BR_TRANSLATOR_DEBUG", "").strip().lower() not in ("", "0", "false", "no")
+_log_lock = threading.Lock()
+
+
+def log(message: str) -> None:
+    """Mensagem de diagnóstico no terminal (stderr), uma linha por vez."""
+    with _log_lock:
+        for line in str(message).splitlines() or [""]:
+            sys.stderr.write(f"[{APP_NAME}] tts: {line}\n")
+        try:
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
+
+
+def _cmdline(cmd) -> str:
+    return shlex.join(str(c) for c in cmd)
+
+
+def _exit_text(code) -> str:
+    """Código de saída legível (negativo = morto por sinal)."""
+    if code is None:
+        return "ainda rodando"
+    if code < 0:
+        names = {-2: "SIGINT", -6: "SIGABRT (abortou)", -9: "SIGKILL", -11: "SIGSEGV (falha de memória)",
+                 -13: "SIGPIPE (o tocador fechou)", -15: "SIGTERM"}
+        return f"morto pelo sinal {names.get(code, -code)}"
+    return f"código {code}"
 
 
 class Cancelled(Exception):
@@ -198,6 +261,8 @@ class PiperInfo:
     cmd: list            # comando base (ex.: ["/usr/bin/piper"] ou [python, "-m", "piper"])
     raw_flag: str        # --output-raw ou --output_raw
     length_flag: str     # --length-scale ou --length_scale
+    debug_flag: str = "" # --debug, se o Piper tiver (usado com BR_TRANSLATOR_DEBUG=1)
+    legacy: bool = False # rhasspy/piper em C++ (2023): só aceita fonemas de 1 caractere
 
     @property
     def display(self) -> str:
@@ -218,14 +283,23 @@ def _probe_piper(cmd: list) -> Optional[PiperInfo]:
     try:
         proc = subprocess.run(cmd + ["--help"], stdin=subprocess.DEVNULL,
                               capture_output=True, timeout=30, env=env)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        log(f"candidato ignorado: {_cmdline(cmd)} ({exc})")
         return None
     out = (proc.stdout + proc.stderr).decode("utf-8", "replace")
     if "--model" not in out:
+        first = next((ln.strip() for ln in out.splitlines() if ln.strip()), "sem saída")
+        log(f"candidato ignorado (não é o Piper TTS): {_cmdline(cmd)} -> {first[:120]}")
         return None
     raw = "--output-raw" if "--output-raw" in out else "--output_raw"
     length = "--length-scale" if "--length-scale" in out else "--length_scale"
-    return PiperInfo(cmd=list(cmd), raw_flag=raw, length_flag=length)
+    debug = "--debug" if "--debug" in out else ""
+    # O Piper antigo (C++) só tem a grafia com sublinhado; o piper1-gpl aceita as duas.
+    legacy = "--output-raw" not in out and ("--output_raw" in out or "--json-input" in out)
+    log(f"Piper encontrado: {_cmdline(cmd)}"
+        + (" (versão antiga em C++: rhasspy/piper)" if legacy else ""))
+    return PiperInfo(cmd=list(cmd), raw_flag=raw, length_flag=length, debug_flag=debug,
+                     legacy=legacy)
 
 
 def _piper_candidates(custom: str):
@@ -271,6 +345,9 @@ def find_piper(custom: str = "", refresh: bool = False) -> Optional[PiperInfo]:
             info = _probe_piper(cmd)
             if info:
                 break
+        if info is None:
+            log("Piper não encontrado" + (f" em {key}" if key else
+                " (procurei piper-tts, piper, /usr/lib/piper, ~/.local/bin e python3 -m piper)"))
         _piper_cache[key] = (info, time.monotonic())
         return info
 
@@ -292,25 +369,38 @@ def _pwcat_supports_raw(path: str) -> bool:
     return _pwcat_raw
 
 
-def find_player(rate: int) -> Optional[list]:
-    """Comando que toca PCM s16le mono lido da entrada padrão."""
+_good_player = ""  # último tocador que funcionou (vai para o começo da fila)
+
+
+def find_players(rate: int) -> list:
+    """Comandos que tocam PCM s16le mono lido da entrada padrão, em ordem de
+    preferência. Se um falhar (ex.: paplay sem servidor PulseAudio), a leitura
+    tenta o próximo."""
     rate = int(rate or 22050)
+    players = []
     path = shutil.which("paplay")  # PulseAudio e PipeWire (pipewire-pulse)
     if path:
-        return [path, "--raw", f"--rate={rate}", "--channels=1", "--format=s16le",
-                f"--client-name={APP_NAME}", "--stream-name=Leitura em voz alta"]
+        players.append([path, "--raw", f"--rate={rate}", "--channels=1", "--format=s16le",
+                        f"--client-name={APP_NAME}", "--stream-name=Leitura em voz alta"])
     path = shutil.which("pw-cat")  # PipeWire puro
     if path and _pwcat_supports_raw(path):
-        return [path, "--playback", "--raw", "--rate", str(rate), "--channels", "1",
-                "--format", "s16", "-"]
+        players.append([path, "--playback", "--raw", "--rate", str(rate), "--channels", "1",
+                        "--format", "s16", "-"])
     path = shutil.which("aplay")  # ALSA (alsa-utils)
     if path:
-        return [path, "-q", "-t", "raw", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-"]
+        players.append([path, "-q", "-t", "raw", "-f", "S16_LE", "-r", str(rate), "-c", "1", "-"])
     path = shutil.which("ffplay")  # FFmpeg
     if path:
-        return [path, "-nodisp", "-autoexit", "-loglevel", "error", "-f", "s16le",
-                "-ar", str(rate), "-ch_layout", "mono", "-i", "-"]
-    return None
+        players.append([path, "-nodisp", "-autoexit", "-loglevel", "error", "-f", "s16le",
+                        "-ar", str(rate), "-ch_layout", "mono", "-i", "-"])
+    players.sort(key=lambda cmd: os.path.basename(cmd[0]) != _good_player)
+    return players
+
+
+def find_player(rate: int) -> Optional[list]:
+    """O tocador preferido (o primeiro de find_players)."""
+    players = find_players(rate)
+    return players[0] if players else None
 
 
 # ---------------------------------------------------------------------------
@@ -459,6 +549,59 @@ def choose_voice(voices: list, lang: str, preferred: Optional[dict] = None) -> O
     return options[0]
 
 
+def _single_codepoint(value) -> bool:
+    return isinstance(value, str) and len(value) == 1
+
+
+def legacy_config(voice: Voice) -> Path:
+    """Configuração da voz que o Piper antigo (C++) consegue ler.
+
+    O piper1-gpl aceita fonemas com mais de um caractere no phoneme_id_map
+    (ex.: "aɪ"), e as vozes atuais do repositório oficial já trazem alguns. O
+    Piper antigo aborta ao ver um deles. Como o fonemizador dele (espeak-ng)
+    só produz fonemas de um caractere, essas entradas nunca seriam usadas:
+    basta tirá-las. Se a voz não tiver nenhuma, usa o arquivo original."""
+    try:
+        with open(voice.config, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        raise TtsError(f"Não foi possível ler a configuração da voz {voice.id}", kind="voice",
+                       details=f"{voice.config}\n\n{exc}") from exc
+    id_map = data.get("phoneme_id_map")
+    ph_map = data.get("phoneme_map")
+    removed = []
+    if isinstance(id_map, dict):
+        removed += [k for k in id_map if not _single_codepoint(k)]
+        data["phoneme_id_map"] = {k: v for k, v in id_map.items() if _single_codepoint(k)}
+    if isinstance(ph_map, dict):
+        bad = [k for k, v in ph_map.items()
+               if not _single_codepoint(k)
+               or not (isinstance(v, list) and all(_single_codepoint(x) for x in v))]
+        removed += bad
+        data["phoneme_map"] = {k: v for k, v in ph_map.items() if k not in bad}
+    if not removed:
+        return voice.config
+
+    target = LEGACY_CONFIG_DIR / voice.config.name
+    try:
+        fresh = target.stat().st_mtime >= voice.config.stat().st_mtime
+    except OSError:
+        fresh = False
+    if not fresh:
+        try:
+            LEGACY_CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(f".{target.name}.tmp")
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, target)
+        except OSError as exc:
+            raise TtsError("Não foi possível preparar a voz para o Piper antigo", kind="voice",
+                           details=f"{target}\n\n{exc}") from exc
+        log(f"voz {voice.id}: {len(removed)} fonema(s) de vários caracteres "
+            f"({', '.join(map(repr, removed[:8]))}{'…' if len(removed) > 8 else ''}) "
+            f"não são aceitos pelo Piper antigo; usando a cópia ajustada {target}")
+    return target
+
+
 # ---------------------------------------------------------------------------
 # Leitura
 # ---------------------------------------------------------------------------
@@ -569,8 +712,13 @@ class Speaker:
             pass
         except TtsError as exc:
             error = exc
+            if exc.kind != "piper-missing":
+                log(f"leitura #{job.id}: ERRO: {exc}")
         except Exception as exc:  # noqa: BLE001 - nunca deixar a interface esperando
-            error = TtsError(f"Erro inesperado na leitura: {exc}")
+            import traceback
+            trace = traceback.format_exc()
+            log(f"leitura #{job.id}: erro inesperado:\n{trace}")
+            error = TtsError(f"Erro inesperado na leitura: {exc}", details=trace)
         finally:
             with self._lock:
                 if self._job is job:
@@ -589,30 +737,66 @@ class Speaker:
         piper = find_piper(job.piper_path)
         if piper is None:
             where = f" em “{job.piper_path}”" if job.piper_path else ""
-            raise TtsError(f"Piper não encontrado{where}. Instale o piper-tts para ouvir os textos.",
-                           kind="piper")
-        player = find_player(job.voice.sample_rate)
-        if player is None:
-            raise TtsError("Nenhum tocador de áudio encontrado: instale pulseaudio-utils "
-                           "(paplay), pipewire ou alsa-utils (aplay).", kind="player")
-        if job.cancelled.is_set():
-            raise Cancelled()
+            raise TtsError(f"Piper não encontrado{where}", kind="piper-missing",
+                           details=PIPER_INSTALL_HELP)
+        players = find_players(job.voice.sample_rate)
+        if not players:
+            log("nenhum tocador de áudio encontrado (paplay, pw-cat, aplay, ffplay)")
+            raise TtsError("Nenhum tocador de áudio encontrado", kind="player",
+                           details="Instale pulseaudio-utils/libpulse (paplay), pipewire (pw-cat) "
+                                   "ou alsa-utils (aplay).")
+        config = legacy_config(job.voice) if piper.legacy else job.voice.config
+        global _good_player
+        earlier = []  # detalhes das tentativas com tocadores que falharam
+        for n, player in enumerate(players):
+            if job.cancelled.is_set():
+                raise Cancelled()
+            try:
+                self._attempt(job, piper, player, config)
+            except TtsError as exc:
+                if earlier:
+                    exc.details = "\n\n".join(earlier + [f"=== {exc} ===\n{exc.details}"])
+                if exc.kind != "player" or n == len(players) - 1:
+                    raise
+                earlier.append(f"=== {exc} ===\n{exc.details}")
+                log(f"leitura #{job.id}: {exc}; tentando com {os.path.basename(players[n + 1][0])}")
+            else:
+                _good_player = os.path.basename(player[0])
+                return
 
-        cmd = piper.cmd + ["-m", str(job.voice.model), "-c", str(job.voice.config),
+    def _attempt(self, job: _Job, piper: PiperInfo, player: list, config: Path):
+        """Uma tentativa de leitura com um tocador."""
+        cmd = piper.cmd + ["-m", str(job.voice.model), "-c", str(config),
                            piper.raw_flag, piper.length_flag, f"{1.0 / job.speed:.3f}"]
+        if DEBUG and piper.debug_flag:
+            cmd.append(piper.debug_flag)
+        player_name = os.path.basename(player[0])
+        # Garante UTF-8 no Piper em Python mesmo com LANG=C (ex.: aberto pelo menu
+        # sem locale): sem isso "ç" e "ã" na entrada derrubam o Piper.
+        env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        lines = job.text.count("\n")
+        log(f"leitura #{job.id}: voz {job.voice.id} ({job.voice.code}, {job.voice.sample_rate} Hz), "
+            f"{len(job.text)} caracteres em {lines} linha(s), velocidade {job.speed:.1f}")
+        log(f"  piper:   {_cmdline(cmd)}")
+        log(f"  tocador: {_cmdline(player)}")
+        started = time.monotonic()
+
         try:
             synth = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE)
+                                     stderr=subprocess.PIPE, env=env)
         except OSError as exc:
-            raise TtsError(f"Não foi possível iniciar o Piper: {exc}", kind="piper") from exc
+            log(f"  falha ao iniciar o Piper: {exc}")
+            raise TtsError("Não foi possível iniciar o Piper", kind="piper",
+                           details=f"{_cmdline(cmd)}\n\n{exc}") from exc
         try:
             play = subprocess.Popen(player, stdin=synth.stdout, stdout=subprocess.DEVNULL,
                                     stderr=subprocess.PIPE)
         except OSError as exc:
             synth.kill()
             synth.wait()
-            raise TtsError(f"Não foi possível iniciar o tocador ({player[0]}): {exc}",
-                           kind="player") from exc
+            log(f"  falha ao iniciar o tocador: {exc}")
+            raise TtsError(f"Não foi possível iniciar o tocador {player_name}", kind="player",
+                           details=f"{_cmdline(player)}\n\n{exc}") from exc
         synth.stdout.close()  # agora é do tocador; se ele fechar, o Piper para
 
         with job.lock:
@@ -620,45 +804,71 @@ class Speaker:
         if job.cancelled.is_set():
             job.cancel()
 
-        synth_err, play_err = deque(maxlen=40), deque(maxlen=20)
-        readers = [threading.Thread(target=self._drain, args=(p.stderr, dq), daemon=True)
-                   for p, dq in ((synth, synth_err), (play, play_err))]
+        synth_err, play_err = deque(maxlen=200), deque(maxlen=50)
+        readers = [threading.Thread(target=self._drain, args=(p.stderr, dq, label), daemon=True)
+                   for p, dq, label in ((synth, synth_err, "piper"), (play, play_err, player_name))]
         for t in readers:
             t.start()
 
         try:
             synth.stdin.write(job.text.encode("utf-8"))
             synth.stdin.close()
-        except (BrokenPipeError, OSError, ValueError):
-            pass  # o Piper morreu ou a leitura foi interrompida: o erro vem abaixo
+        except (BrokenPipeError, OSError, ValueError) as exc:
+            log(f"  não foi possível enviar o texto ao Piper: {exc}")  # o motivo vem abaixo
 
         play.wait()
         try:
             synth.wait(timeout=3)
         except subprocess.TimeoutExpired:
+            log("  o Piper não terminou depois que o tocador fechou: encerrando")
             synth.kill()
             synth.wait()
         for t in readers:
             t.join(timeout=1)
 
+        elapsed = time.monotonic() - started
         if job.cancelled.is_set():
+            log(f"leitura #{job.id}: interrompida após {elapsed:.1f}s")
             raise Cancelled()
+        log(f"leitura #{job.id}: piper {_exit_text(synth.returncode)}, "
+            f"{player_name} {_exit_text(play.returncode)}, {elapsed:.1f}s")
+
+        def details():
+            parts = [f"Piper: {_cmdline(cmd)}", f"  → {_exit_text(synth.returncode)}",
+                     f"Tocador: {_cmdline(player)}", f"  → {_exit_text(play.returncode)}"]
+            if synth_err:
+                parts += ["", "Mensagens do Piper:", *synth_err]
+            if play_err:
+                parts += ["", f"Mensagens do {player_name}:", *play_err]
+            return "\n".join(parts)
+
+        # O ffplay sai com código 0 mesmo quando não consegue abrir a saída de som.
+        play_failed = play.returncode not in (0, None) or (
+            player_name == "ffplay" and any(
+                re.search(r"audio open failed|failed to open", ln, re.I) for ln in play_err))
+
+        # O tocador vem primeiro: se ele falha, o Piper morre em seguida com
+        # "Broken pipe", e a culpa não é dele.
+        if play_failed:
+            detail = _tail(play_err)
+            raise TtsError(f"O tocador {player_name} falhou"
+                           + (f": {detail}" if detail else f" ({_exit_text(play.returncode)})"),
+                           kind="player", details=details())
         if synth.returncode not in (0, None) and synth.returncode != -13:  # -13: SIGPIPE
             detail = _tail(synth_err)
             raise TtsError("O Piper não conseguiu gerar o áudio"
-                           + (f": {detail}" if detail else f" (código {synth.returncode})."),
-                           kind="piper")
-        if play.returncode not in (0, None):
-            detail = _tail(play_err)
-            raise TtsError(f"O tocador {os.path.basename(player[0])} falhou"
-                           + (f": {detail}" if detail else f" (código {play.returncode})."),
-                           kind="player")
+                           + (f": {detail}" if detail else f" ({_exit_text(synth.returncode)})"),
+                           kind="piper", details=details())
 
     @staticmethod
-    def _drain(stream, dq):
+    def _drain(stream, dq, label=""):
+        """Lê as mensagens de um processo: guarda as últimas e mostra no terminal."""
         try:
             for raw in iter(stream.readline, b""):
-                dq.append(raw.decode("utf-8", "replace").rstrip())
+                line = raw.decode("utf-8", "replace").rstrip()
+                dq.append(line)
+                if line.strip():
+                    log(f"[{label}] {line}")
         except (OSError, ValueError):
             pass
         finally:
@@ -770,6 +980,7 @@ def download_voice(entry: dict, dest: Path = VOICES_DIR,
     for path, info in files:
         target = dest / os.path.basename(path)
         tmp = target.with_name(f".{target.name}.part")
+        log(f"baixando {_file_url(path)} -> {target}")
         md5 = hashlib.md5()
         try:
             with _urlopen(_file_url(path), timeout=60) as resp, open(tmp, "wb") as out:
