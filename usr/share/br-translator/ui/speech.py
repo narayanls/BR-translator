@@ -193,8 +193,9 @@ def show_error_details(parent, error: tts.TtsError):
 
 
 def show_install_help(parent):
-    """Como instalar o Piper (pacotes do AUR), com botão para copiar o comando."""
-    dialog = new_alert(parent, "Instalar o Piper", tts.PIPER_INSTALL_HELP)
+    """Como instalar o Piper nesta distribuição, com botão para copiar o comando."""
+    text, command = tts.piper_install_help()
+    dialog = new_alert(parent, "Instalar o Piper", text)
     dialog.add_response("copy", "Copiar comando")
     dialog.add_response("close", "Fechar")
     dialog.set_default_response("close")
@@ -202,10 +203,10 @@ def show_install_help(parent):
 
     def on_response(_d, response):
         if response == "copy":
-            parent.get_clipboard().set("yay -S piper-tts")
+            parent.get_clipboard().set(command)
             toast_owner = parent if hasattr(parent, "toast") else getattr(parent, "win", None)
             if toast_owner is not None:
-                toast_owner.toast("Comando copiado: yay -S piper-tts")
+                toast_owner.toast(f"Comando copiado: {command}")
 
     dialog.connect("response", on_response)
     present_alert(dialog, parent)

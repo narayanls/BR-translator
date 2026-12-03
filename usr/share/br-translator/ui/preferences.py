@@ -366,9 +366,7 @@ class PreferencesDialog(_Base):
         def show(info, player):
             if info is None:
                 where = f" em “{path}”" if path else ""
-                self.piper_row.set_subtitle(
-                    f"Não encontrado{where}: instale pelo AUR piper-tts, piper-tts-bin "
-                    "ou piper-tts-git")
+                self.piper_row.set_subtitle(f"Não encontrado{where}: {tts.piper_install_short()}")
                 self.piper_help.set_visible(True)
             elif player is None:
                 self.piper_row.set_subtitle(f"{info.display} · nenhum tocador de áudio "

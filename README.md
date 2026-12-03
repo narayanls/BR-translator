@@ -44,7 +44,7 @@ Opcionais, para traduzir o texto selecionado:
 
 Opcionais, para ouvir os textos (veja [Leitura em voz alta](#leitura-em-voz-alta)):
 
-- Piper: **um** destes pacotes do AUR: `piper-tts`, `piper-tts-bin` ou `piper-tts-git` (fora do Arch: `pipx install piper-tts`)
+- Piper: no Arch, **um** destes pacotes do AUR: `piper-tts`, `piper-tts-bin` ou `piper-tts-git`; no Debian/Ubuntu e demais, `pipx install piper-tts`
 - Tocador de áudio: `paplay` (`libpulse` no Arch, `pulseaudio-utils` no Debian/Ubuntu), `pw-cat` (PipeWire) ou `aplay` (`alsa-utils`)
 
 Você também precisa de uma **chave de API** de pelo menos um provedor:
@@ -210,13 +210,15 @@ Opções do modo terminal: `-f/--de`, `-t/--para`, `-p/--provedor`, `-m/--modelo
 
 Os botões **Ouvir**, na parte de baixo de cada balão, leem o texto original e a tradução com o **Piper**, um sintetizador de voz neural que roda no próprio computador: o texto não sai da sua máquina. Enquanto lê, o botão vira **Parar**; `Esc`, ouvir o outro balão ou mudar o texto também interrompem a leitura. O Piper é opcional: sem ele, o resto do app funciona normalmente.
 
-**1. Instale o Piper.** Ele não está nos repositórios oficiais do Arch; instale **um** destes pacotes do AUR (qualquer um serve):
+**1. Instale o Piper.** Ele não está nos repositórios oficiais do Arch nem nos do Debian/Ubuntu (lá, o pacote `piper` é o configurador de mouses). Ao clicar em Ouvir sem o Piper, o app mostra o comando certo para a sua distribuição.
+
+*Arch e derivados:* instale **um** destes pacotes do AUR (qualquer um serve):
 
 | Pacote AUR | O que é |
 |---|---|
 | `piper-tts` | versão atual do Piper ([piper1-gpl](https://github.com/OHF-Voice/piper1-gpl)) |
-| `piper-tts-bin` | binário antigo em C++ ([rhasspy/piper](https://github.com/rhasspy/piper)), já compilado |
-| `piper-tts-git` | compilado direto do repositório git |
+| `piper-tts-bin` | versão antiga em C++ ([rhasspy/piper](https://github.com/rhasspy/piper)), já compilada |
+| `piper-tts-git` | versão antiga em C++ ([rhasspy/piper](https://github.com/rhasspy/piper)), compilada do git |
 
 ```bash
 yay -S piper-tts
@@ -224,13 +226,20 @@ yay -S piper-tts
 yay -S piper-tts --mflags "--nocheck"
 ```
 
-Fora do Arch: `pipx install piper-tts`.
+*Debian, Ubuntu e derivados* (e outras distribuições): instale a versão oficial pelo `pipx`, sem compilar nada:
+
+```bash
+sudo apt install pipx
+pipx install piper-tts
+```
+
+O programa fica em `~/.local/bin/piper`, onde o app já procura (mesmo que essa pasta não esteja no `PATH`).
 
 Como em todo pacote do AUR, confira o PKGBUILD antes de instalar. O app encontra o Piper sozinho (`piper-tts`, `piper`, `/usr/lib/piper/piper`, `~/.local/bin/piper` ou `python3 -m piper`) e ignora o configurador de mouses que também se chama `piper` (libratbag). Se ele estiver em outro lugar, informe o caminho em **Preferências → Leitura em voz alta**.
 
 **2. Tenha uma voz para o idioma.** Ao clicar em Ouvir num idioma sem voz instalada, o app oferece **Baixar voz**: ele escolhe uma voz recomendada no [repositório oficial de vozes do Piper](https://huggingface.co/rhasspy/piper-voices) (para o português do Brasil, `pt_BR-faber-medium`) e salva em `~/.local/share/br-translator/voices`. Também dá para baixar em **Preferências → Leitura em voz alta → Baixar uma voz**. Vozes instaladas por outros meios também são encontradas (`~/.local/share/piper/voices`, `/usr/share/piper-voices` ou uma pasta extra escolhida nas Preferências).
 
-Com o `piper-tts-bin` (Piper antigo), as vozes atuais trazem alguns fonemas que ele não aceita; o app usa automaticamente uma cópia ajustada da configuração da voz em `~/.cache/br-translator/piper-legacy`.
+Com o `piper-tts-bin` ou o `piper-tts-git` (Piper antigo), as vozes atuais trazem alguns fonemas que ele não aceita; o app usa automaticamente uma cópia ajustada da configuração da voz em `~/.cache/br-translator/piper-legacy`.
 
 **Idioma lido:** a tradução usa o idioma de destino; o original usa o idioma de origem ou, com "Detectar idioma", o idioma detectado na última tradução daquele texto (antes de traduzir, o app dá um palpite pelo próprio texto). Nas Preferências ficam a voz preferida de cada idioma e a velocidade da fala.
 

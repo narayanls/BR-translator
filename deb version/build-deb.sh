@@ -60,6 +60,10 @@ rm -f "$DEB"
 #    -C .   define o diretório raiz como o atual (~/Github/BR-translator-deb/)
 #    usr/   é o único caminho incluído no pacote
 #    libadwaita >= 1.4: Debian 13+ / Ubuntu 24.04+
+#    Leitura em voz alta (opcional): o Piper NÃO está nos repositórios do
+#    Debian/Ubuntu (lá "piper" é o configurador de mouses). O usuário instala
+#    com "pipx install piper-tts" (o app mostra o comando); por isso o pipx vai
+#    em Suggests, e um tocador de áudio (paplay, pw-cat ou aplay) em Recommends.
 fpm -s dir -t deb \
     -n "$PKGNAME" \
     -v "$VERSION" \
@@ -82,6 +86,8 @@ fpm -s dir -t deb \
     --deb-recommends "wl-clipboard | xclip | xsel" \
     --deb-recommends "pkexec | policykit-1" \
     --deb-recommends "libnotify-bin" \
+    --deb-recommends "pulseaudio-utils | pipewire-bin | alsa-utils" \
+    --deb-suggests "pipx" \
     usr/
 
 echo

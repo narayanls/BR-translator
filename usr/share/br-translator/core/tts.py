@@ -71,22 +71,69 @@ VOICES_INDEX_URL = PIPER_VOICES_BASE + "voices.json"
 VOICES_INDEX_MAX_AGE = 7 * 24 * 3600
 PIPER_HOME = "https://github.com/OHF-Voice/piper1-gpl"
 HELP_URL = f"{REPO_URL}#leitura-em-voz-alta"
-# O Piper não está nos repositórios oficiais do Arch: só no AUR.
+# O Piper não está nos repositórios oficiais do Arch (só no AUR) nem nos do
+# Debian/Ubuntu (lá o pacote "piper" é o configurador de mouses do libratbag).
 PIPER_AUR_PACKAGES = (
     ("piper-tts", "versão atual do Piper (piper1-gpl)"),
-    ("piper-tts-bin", "binário antigo em C++, já compilado"),
-    ("piper-tts-git", "compilado direto do repositório git"),
+    ("piper-tts-bin", "versão antiga em C++ (rhasspy/piper), já compilada"),
+    ("piper-tts-git", "versão antiga em C++ (rhasspy/piper), compilada do git"),
 )
-PIPER_INSTALL_HELP = (
-    "O Piper não vem nos repositórios oficiais do Arch. Instale UM destes "
-    "pacotes do AUR (qualquer um serve):\n\n"
-    + "\n".join(f"  • {name}: {desc}" for name, desc in PIPER_AUR_PACKAGES)
-    + "\n\nExemplo:\n  yay -S piper-tts\n"
-    "  (se o build falhar nos testes: yay -S piper-tts --mflags \"--nocheck\")\n\n"
-    "Em outras distribuições: pipx install piper-tts\n\n"
-    "Depois é só clicar em Ouvir de novo. Se o Piper estiver em outro lugar, "
-    "informe o caminho em Preferências → Leitura em voz alta."
-)
+_INSTALL_FOOTER = ("\n\nDepois é só clicar em Ouvir de novo. Se o Piper estiver em outro "
+                   "lugar, informe o caminho em Preferências → Leitura em voz alta.")
+
+
+def _os_family() -> str:
+    """"arch", "debian", "fedora", "suse" ou "" (lido do /etc/os-release)."""
+    ids = ""
+    for path in ("/etc/os-release", "/usr/lib/os-release"):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                for line in fh:
+                    key, _sep, value = line.strip().partition("=")
+                    if key in ("ID", "ID_LIKE"):
+                        ids += " " + value.strip('"').lower()
+            break
+        except OSError:
+            continue
+    words = ids.split()
+    for family, names in (("arch", ("arch", "manjaro", "biglinux", "endeavouros")),
+                          ("debian", ("debian", "ubuntu")),
+                          ("fedora", ("fedora", "rhel", "centos")),
+                          ("suse", ("suse", "opensuse"))):
+        if any(n in words or any(w.startswith(n) for w in words) for n in names):
+            return family
+    return ""
+
+
+def piper_install_help() -> tuple:
+    """(texto explicativo, comando para copiar) conforme a distribuição."""
+    family = _os_family()
+    if family == "arch":
+        command = "yay -S piper-tts"
+        text = ("O Piper não vem nos repositórios oficiais do Arch. Instale UM destes "
+                "pacotes do AUR (qualquer um serve):\n\n"
+                + "\n".join(f"  • {name}: {desc}" for name, desc in PIPER_AUR_PACKAGES)
+                + f"\n\nExemplo:\n  {command}\n"
+                "  (se o build falhar nos testes: yay -S piper-tts --mflags \"--nocheck\")")
+    else:
+        install_pipx = {"debian": "sudo apt install pipx", "fedora": "sudo dnf install pipx",
+                        "suse": "sudo zypper install python3-pipx"}.get(family, "")
+        command = f"{install_pipx} && pipx install piper-tts" if install_pipx \
+            else "pipx install piper-tts"
+        where = {"debian": "do Debian e do Ubuntu"}.get(family, "da sua distribuição")
+        text = (f"O Piper não está nos repositórios {where}. Instale a versão oficial "
+                "pelo pipx (não precisa compilar nada):\n\n"
+                + (f"  {install_pipx}\n" if install_pipx else "")
+                + "  pipx install piper-tts\n\n"
+                "O programa fica em ~/.local/bin/piper, onde o app já procura.")
+    return text + _INSTALL_FOOTER, command
+
+
+def piper_install_short() -> str:
+    """Dica curta para a linha de status das Preferências."""
+    if _os_family() == "arch":
+        return "instale pelo AUR piper-tts, piper-tts-bin ou piper-tts-git"
+    return "instale com: pipx install piper-tts"
 
 SPEED_MIN, SPEED_MAX, SPEED_DEFAULT = 0.5, 2.0, 1.0
 
@@ -738,7 +785,7 @@ class Speaker:
         if piper is None:
             where = f" em “{job.piper_path}”" if job.piper_path else ""
             raise TtsError(f"Piper não encontrado{where}", kind="piper-missing",
-                           details=PIPER_INSTALL_HELP)
+                           details=piper_install_help()[0])
         players = find_players(job.voice.sample_rate)
         if not players:
             log("nenhum tocador de áudio encontrado (paplay, pw-cat, aplay, ffplay)")
