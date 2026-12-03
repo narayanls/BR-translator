@@ -9,24 +9,29 @@ verificar atualizações, atualizar a lista de modelos) continuam imediatas.
 
 Tom, temperatura e modelo ficam na janela principal, porque mudam conforme o
 texto e o modelo usados.
+
+O grupo "Leitura em voz alta" configura o Piper (texto para fala local): onde
+está o programa, a velocidade, a voz de cada idioma e o download de vozes.
 """
 
 import os
+import threading
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gtk  # noqa: E402
+from gi.repository import Adw, GLib, Gtk  # noqa: E402
 
 import core  # noqa: E402
-from core import secret_store, updater  # noqa: E402
+from core import secret_store, tts, updater  # noqa: E402
 
 from .model_updates import format_refreshed  # noqa: E402
 from .utils import (  # noqa: E402
     OPACITY_MAX,
     OPACITY_MIN,
     apply_window_opacity,
+    make_dropdown,
     new_alert,
     normalize_opacity,
     open_uri,
@@ -68,6 +73,7 @@ class PreferencesDialog(_Base):
         page = Adw.PreferencesPage()
         page.add(self._translation_group())
         page.add(self._appearance_group())
+        page.add(self._speech_group())
         for pid in core.PROVIDER_IDS:
             page.add(self._provider_group(pid))
         page.add(self._history_group())
@@ -108,6 +114,10 @@ class PreferencesDialog(_Base):
             self._draft[key] = value
         self._update_dirty()
 
+    def _value(self, key):
+        """Valor atual de uma preferência, considerando o rascunho."""
+        return self._draft.get(key, self.cfg.get(key))
+
     def _set_key(self, pid, value):
         value = (value or "").strip()
         if value == self.cfg.stored_api_key(pid):
@@ -134,6 +144,7 @@ class PreferencesDialog(_Base):
             return
         self.cfg.update(self._draft)
         self.cfg.save()
+        tts.invalidate_voices()  # a pasta de vozes pode ter mudado
         self._draft.clear()
         self._pending_keys.clear()
         self._update_dirty()
@@ -268,6 +279,162 @@ class PreferencesDialog(_Base):
         row.add_suffix(scale)
         group.add(row)
         return group
+
+    def _speech_group(self):
+        group = Adw.PreferencesGroup(
+            title="Leitura em voz alta",
+            description="Os botões “Ouvir” leem os textos com o Piper, no próprio "
+                        "computador: o texto não sai daqui.")
+
+        # Situação do Piper e do tocador (a busca roda fora da interface).
+        self.piper_row = Adw.ActionRow(title="Piper", subtitle="Procurando…")
+        self.piper_help = Gtk.Button(label="Como instalar", valign=Gtk.Align.CENTER,
+                                     visible=False)
+        self.piper_help.connect("clicked", lambda _b: open_uri(self.win, tts.HELP_URL))
+        self.piper_row.add_suffix(self.piper_help)
+        group.add(self.piper_row)
+
+        path_row = Adw.EntryRow(title="Programa do Piper (vazio: procurar sozinho)",
+                                show_apply_button=True)
+        path_row.set_text(self.cfg.get("tts_piper_path", ""))
+        path_row.connect("changed", lambda r: self._set("tts_piper_path", r.get_text().strip()))
+        path_row.connect("apply", lambda r: self._check_piper(r.get_text().strip()))
+        group.add(path_row)
+        self._check_piper(self.cfg.get("tts_piper_path", ""))
+
+        speed_row = Adw.ActionRow(title="Velocidade da fala")
+        adj = Gtk.Adjustment(value=float(self.cfg.get("tts_speed", tts.SPEED_DEFAULT)),
+                             lower=tts.SPEED_MIN, upper=tts.SPEED_MAX,
+                             step_increment=0.1, page_increment=0.25)
+        speed = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adj,
+                          digits=1, draw_value=True, value_pos=Gtk.PositionType.RIGHT,
+                          valign=Gtk.Align.CENTER)
+        speed.set_size_request(220, -1)
+        speed.set_round_digits(1)
+        speed.add_mark(tts.SPEED_DEFAULT, Gtk.PositionType.BOTTOM, None)
+        if hasattr(speed, "set_format_value_func"):
+            speed.set_format_value_func(
+                lambda _s, value, *_a: f"{value:.1f}×".replace(".", ","))
+        speed.connect("value-changed",
+                      lambda s: self._set("tts_speed", round(s.get_value(), 1)))
+        speed_row.add_suffix(speed)
+        group.add(speed_row)
+
+        self.voices_row = Adw.ExpanderRow(title="Vozes instaladas")
+        self._voice_rows = []
+        group.add(self.voices_row)
+        self._fill_voices()
+
+        dir_row = Adw.EntryRow(title="Pasta extra de vozes (opcional)", show_apply_button=True)
+        dir_row.set_text(self.cfg.get("tts_voices_dir", ""))
+        dir_row.connect("changed", lambda r: self._set("tts_voices_dir", r.get_text().strip()))
+        dir_row.connect("apply", lambda _r: self._fill_voices())
+        group.add(dir_row)
+
+        # Baixar uma voz do repositório oficial do Piper.
+        codes = [c for c, _n, _p in core.LANGUAGES]
+        download = Adw.ActionRow(title="Baixar uma voz",
+                                 subtitle="Do repositório oficial do Piper (rhasspy/piper-voices)")
+        lang_dd = make_dropdown([core.lang_name(c) for c in codes], "Idioma da voz",
+                                searchable=True)
+        pt = self.cfg.get("pt_variant", "pt-BR")
+        lang_dd.set_selected(codes.index(pt) if pt in codes else 0)
+        lang_dd.set_valign(Gtk.Align.CENTER)
+        get_btn = Gtk.Button(label="Baixar", valign=Gtk.Align.CENTER)
+        get_btn.connect("clicked", lambda _b: self.win.speech.download_voice(
+            codes[max(0, lang_dd.get_selected())], parent=self, on_done=self._fill_voices))
+        folder_btn = Gtk.Button(icon_name="folder-open-symbolic", valign=Gtk.Align.CENTER,
+                                tooltip_text="Abrir a pasta das vozes baixadas")
+        folder_btn.add_css_class("flat")
+        folder_btn.connect("clicked", lambda _b: self._open_voices_dir())
+        download.add_suffix(lang_dd)
+        download.add_suffix(get_btn)
+        download.add_suffix(folder_btn)
+        group.add(download)
+        return group
+
+    def _check_piper(self, path):
+        self.piper_row.set_subtitle("Procurando…")
+        self.piper_help.set_visible(False)
+
+        def work():
+            info = tts.find_piper(path, refresh=True)
+            player = tts.find_player(22050)
+            GLib.idle_add(show, info, player)
+
+        def show(info, player):
+            if info is None:
+                where = f" em “{path}”" if path else ""
+                self.piper_row.set_subtitle(f"Não encontrado{where}: instale o piper-tts")
+                self.piper_help.set_visible(True)
+            elif player is None:
+                self.piper_row.set_subtitle(f"{info.display} · nenhum tocador de áudio "
+                                            "(instale pulseaudio-utils ou alsa-utils)")
+                self.piper_help.set_visible(True)
+            else:
+                self.piper_row.set_subtitle(
+                    f"{info.display} · som pelo {os.path.basename(player[0])}")
+            return GLib.SOURCE_REMOVE
+
+        threading.Thread(target=work, daemon=True, name="piper-check").start()
+
+    def _open_voices_dir(self):
+        try:
+            tts.VOICES_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self.win.toast(f"Não foi possível criar {tts.VOICES_DIR}: {exc}")
+            return
+        open_uri(self.win, tts.VOICES_DIR.as_uri())
+
+    @staticmethod
+    def _voice_language(code, voice):
+        for app_code, _n, _p in core.LANGUAGES:
+            if tts.piper_code(app_code) == code:
+                return core.lang_name(app_code)
+        return voice.language or code
+
+    def _fill_voices(self):
+        """(Re)monta a lista de vozes instaladas, agrupadas por idioma."""
+        for row in self._voice_rows:
+            self.voices_row.remove(row)
+        self._voice_rows = []
+        voices = tts.list_voices(self._value("tts_voices_dir") or "", refresh=True)
+        by_code = {}
+        for voice in voices:
+            by_code.setdefault(voice.code, []).append(voice)
+
+        n = len(voices)
+        if n == 0:
+            self.voices_row.set_subtitle("Nenhuma voz encontrada: baixe uma abaixo")
+            hint = Adw.ActionRow(title="Nenhuma voz do Piper encontrada",
+                                 subtitle=f"Procurei em {tts.VOICES_DIR} e nas pastas "
+                                          "padrão do Piper")
+            self._voice_rows.append(hint)
+            self.voices_row.add_row(hint)
+            return
+        self.voices_row.set_subtitle("1 voz encontrada" if n == 1 else f"{n} vozes encontradas")
+
+        prefs = self._value("tts_voices") or {}
+        for code in sorted(by_code, key=lambda c: self._voice_language(c, by_code[c][0])):
+            options = sorted(by_code[code], key=tts.Voice.rank)
+            title = self._voice_language(code, options[0])
+            if len(options) == 1:
+                row = Adw.ActionRow(title=title, subtitle=options[0].label)
+                row.set_tooltip_text(str(options[0].model))
+            else:
+                ids = [v.id for v in options]
+                current = prefs.get(code)
+                row = self._combo(title, [v.label for v in options],
+                                  ids.index(current) if current in ids else 0,
+                                  lambda i, c=code, ids=ids: self._set_voice(c, ids[i]),
+                                  subtitle=code)
+            self._voice_rows.append(row)
+            self.voices_row.add_row(row)
+
+    def _set_voice(self, code, voice_id):
+        prefs = dict(self._value("tts_voices") or {})
+        prefs[code] = voice_id
+        self._set("tts_voices", prefs)
 
     def _provider_group(self, pid):
         prov = core.PROVIDERS[pid]

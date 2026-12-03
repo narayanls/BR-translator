@@ -8,8 +8,10 @@ Núcleo do BR-translator (sem dependência de GTK).
                       listas dos provedores e substituições
     secret_store.py   chaves de API em secrets.json (permissão 0600)
     updater.py        verificação, download e instalação de atualizações
+    tts.py            leitura em voz alta local com o Piper (vozes, tocador,
+                      download de vozes)
 
-Os submódulos models, secret_store e updater são importados sob demanda:
+Os submódulos models, secret_store, updater e tts são importados sob demanda:
 
     from core import updater
 

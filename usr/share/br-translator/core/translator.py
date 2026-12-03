@@ -31,7 +31,7 @@ from . import secret_store
 
 APP_NAME = "BR-translator"
 APP_ID = "io.github.narayanls.br-translator"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 REPO_URL = "https://github.com/narayanls/BR-translator"
 
 AUTO = "auto"
@@ -225,6 +225,11 @@ DEFAULTS: dict = {
     "window_height": 620,
     "window_opacity": 100,         # opacidade do fundo da janela, em % (50 a 100)
     "recent_models": [],           # "provedor:modelo" usados recentemente (seletor)
+    # Leitura em voz alta com o Piper (core/tts.py)
+    "tts_piper_path": "",          # programa do Piper; vazio = procurar sozinho
+    "tts_voices_dir": "",          # pasta extra de vozes (.onnx + .onnx.json)
+    "tts_speed": 1.0,              # velocidade da fala (0,5 a 2,0)
+    "tts_voices": {},              # voz escolhida por idioma do Piper: {"pt_BR": "pt_BR-faber-medium"}
     # Atualizações
     "check_updates": True,         # verificar ao abrir o app
     "last_update_check": 0.0,      # timestamp da última verificação automática

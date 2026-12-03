@@ -13,11 +13,12 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 import core  # noqa: E402
 
-from core import updater  # noqa: E402
+from core import tts, updater  # noqa: E402
 
 from .model_selector import ModelSelector, remember_recent  # noqa: E402
 from .model_updates import ModelUpdateManager  # noqa: E402
 from .preferences import PreferencesDialog  # noqa: E402
+from .speech import SpeechController  # noqa: E402
 from .updates import UpdateManager  # noqa: E402
 from .utils import (  # noqa: E402
     INVALID_POS,
@@ -31,7 +32,9 @@ from .utils import (  # noqa: E402
 
 SHORTCUTS = [
     ("Ctrl + Enter", "Traduzir"),
-    ("Esc", "Cancelar a tradução em andamento"),
+    ("Esc", "Cancelar a tradução ou parar a leitura"),
+    ("Ctrl + Shift + O", "Ouvir o texto original"),
+    ("Ctrl + Shift + T", "Ouvir a tradução"),
     ("Ctrl + Shift + S", "Inverter idiomas e textos"),
     ("Ctrl + Shift + C", "Copiar a tradução"),
     ("Ctrl + M", "Escolher o modelo de IA"),
@@ -59,12 +62,14 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self._last_result = None
         self._current_key = ""
         self._actions = {}
+        self._detected = ("", None)  # (texto original, idioma detectado pela IA)
 
         self.src_codes = [core.AUTO] + [c for c, _n, _p in core.LANGUAGES]
         self.tgt_codes = [c for c, _n, _p in core.LANGUAGES]
 
         self.updates = UpdateManager(self)
         self.models = ModelUpdateManager(self)
+        self.speech = SpeechController(self)  # botões "Ouvir" (Piper)
 
         self._build_ui()
         self._setup_actions()
@@ -142,6 +147,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self.count_label.add_css_class("dim-label")
         self.count_label.add_css_class("br-status")
         src_bar.append(self.count_label)
+        src_bar.append(self.speech.make_button("source"))
         clear_btn = icon_button("edit-clear-all-symbolic", "Limpar (Ctrl+L)")
         clear_btn.set_action_name("win.clear")
         src_bar.append(clear_btn)
@@ -161,6 +167,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
         copy_btn.set_action_name("win.copy-translation")
         tgt_bar.append(self.spinner)
         tgt_bar.append(self.status_label)
+        tgt_bar.append(self.speech.make_button("target"))
         tgt_bar.append(copy_btn)
         tgt_pane.append(tgt_bar)
 
@@ -206,8 +213,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
 
         src_buf = self.src_view.get_buffer()
         src_buf.connect("changed", self._on_source_changed)
-        self.tgt_view.get_buffer().connect(
-            "changed", lambda b: self.tgt_placeholder.set_visible(b.get_char_count() == 0))
+        self.tgt_view.get_buffer().connect("changed", self._on_target_changed)
         self._on_source_changed(src_buf)
 
     def _build_controls(self) -> Gtk.CenterBox:
@@ -294,7 +300,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
                 self.app.set_accels_for_action(f"win.{name}", accels)
 
         add("translate", self.start_translation, ["<Control>Return", "<Control>KP_Enter"])
-        add("cancel", self.cancel_translation, ["Escape"])
+        add("cancel", self._on_escape, ["Escape"])
         add("swap", self.swap_languages, ["<Control><Shift>s"])
         add("copy-translation", self.copy_translation, ["<Control><Shift>c"])
         add("clear", self.clear_texts, ["<Control>l"])
@@ -305,6 +311,8 @@ class TranslatorWindow(Adw.ApplicationWindow):
         add("choose-model", self.model_selector.popup, ["<Control>m"])
         add("check-updates", lambda: self.updates.check(manual=True))
         add("show-update", self.updates.show_release_dialog)
+        add("listen-source", lambda: self.speech.toggle("source"), ["<Control><Shift>o"])
+        add("listen-translation", lambda: self.speech.toggle("target"), ["<Control><Shift>t"])
         self._actions["cancel"].set_enabled(False)
 
     # -- sincronização com a configuração -----------------------------------
@@ -405,8 +413,13 @@ class TranslatorWindow(Adw.ApplicationWindow):
 
     def _on_source_changed(self, buf):
         self._update_counter()
+        self.speech.stop_if_reading("source")
         if not self._suppress:
             self._maybe_auto()
+
+    def _on_target_changed(self, buf):
+        self.tgt_placeholder.set_visible(buf.get_char_count() == 0)
+        self.speech.stop_if_reading("target")
 
     def _update_counter(self):
         n = self.src_view.get_buffer().get_char_count()
@@ -448,6 +461,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
 
     def _on_close_request(self, _win):
         self._request_id += 1  # descarta respostas pendentes
+        self.speech.stop()
         self.save_state()
         return False
 
@@ -497,6 +511,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self._set_busy(False)
         self._set_output(item.get("translation", ""))
         self._last_result = self._result_from_history(item)
+        self._detected = (req.text, item.get("detected"))
         target = item.get("target") or req.target
         detected = item.get("detected")
         parts = [f"{core.lang_name(detected)} (detectado)"] if req.source == core.AUTO and detected \
@@ -543,6 +558,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
             return GLib.SOURCE_REMOVE
         self._set_busy(False)
         self._last_result = result
+        self._detected = (req.text, result.detected)
         if not result.text:
             self._set_output("")
             self.status_label.set_text("O modelo devolveu uma resposta vazia")
@@ -601,7 +617,19 @@ class TranslatorWindow(Adw.ApplicationWindow):
             self.translate_btn.set_label("Traduzir")
             self.translate_btn.remove_css_class("destructive-action")
             self.translate_btn.add_css_class("suggested-action")
-        self._actions["cancel"].set_enabled(busy)
+        self.update_cancel_action()
+
+    def update_cancel_action(self):
+        """Esc vale enquanto há tradução em andamento ou leitura em voz alta."""
+        action = self._actions.get("cancel")
+        if action is not None:
+            action.set_enabled(self._busy or self.speech.active is not None)
+
+    def _on_escape(self):
+        if self._busy:
+            self.cancel_translation()
+        else:
+            self.speech.stop()
 
     def _set_output(self, text):
         self.tgt_view.get_buffer().set_text(text)
@@ -652,6 +680,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
             self.tgt_codes[self.tgt_dd.get_selected()]
         cfg.save()
         self._last_result = None
+        self._detected = ("", None)
         self.status_label.set_text("")
         if out_text.strip():
             # Os textos só trocaram de lugar: a "tradução" já está pronta.
@@ -687,7 +716,28 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self._on_source_changed(self.src_view.get_buffer())
         self.status_label.set_text("")
         self._last_result = None
+        self._detected = ("", None)
         self.src_view.grab_focus()
+
+    # -- leitura em voz alta ----------------------------------------------------
+    def speech_source(self, pane):
+        """Texto de um balão e o idioma dele, para a leitura em voz alta."""
+        cfg = self.config
+        if pane == "target":
+            text = buffer_text(self.tgt_view.get_buffer())
+            last = self._last_result
+            lang = (last.target_used if last and last.target_used else None) \
+                or cfg.get("target_lang", "pt-BR")
+            return text, lang
+        text = buffer_text(self.src_view.get_buffer())
+        lang = cfg.get("source_lang", core.AUTO)
+        if lang == core.AUTO:
+            known_text, detected = self._detected
+            if detected and detected != core.AUTO and known_text.strip() == text.strip():
+                lang = detected  # a IA já disse o idioma deste texto
+            else:
+                lang = tts.guess_language(text, cfg.get("pt_variant", "pt-BR"))
+        return text, lang
 
     # -- atualizações ---------------------------------------------------------
     def show_update_banner(self, version):
@@ -825,4 +875,5 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self.status_label.set_text("Restaurado do histórico · sem nova requisição")
         self.status_label.set_tooltip_text("Clique em Traduzir para pedir uma nova versão à IA.")
         self._last_result = self._result_from_history(item)
+        self._detected = (item.get("text", ""), item.get("detected"))
         self.history_popover.popdown()

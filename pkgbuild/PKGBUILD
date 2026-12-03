@@ -7,6 +7,7 @@ depends=(
     'python-gobject'
     'gtk4'
     'libadwaita'
+    'piper-tts'
 )
 #makedepends=('')
 optdepends=(
@@ -15,6 +16,8 @@ optdepends=(
     'xclip: traduzir o texto selecionado no X11'
     'xsel: alternativa ao xclip no X11'
     'libnotify: avisos quando o lançador falha fora do terminal'
+    'libpulse: tocar a leitura em voz alta com o paplay (PipeWire ou PulseAudio)'
+    'alsa-utils: alternativa para tocar a leitura em voz alta (aplay)'
 )
 #conflicts=('')
 #provides=('')
