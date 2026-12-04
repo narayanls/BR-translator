@@ -129,7 +129,7 @@ Modelos recomendados (padrão):
 | Provedor | Modelo recomendado | Observação |
 |---|---|---|
 | Maritaca AI | `S5` | Modelo mais recente, mais capaz e mais barato da Maritaca. Outros: `S5-nano`, `sabia-4`, `sabiazinho-4`, `sabia-4-thinking` |
-| OpenRouter | `~google/gemini-flash-latest` | Apelido que sempre aponta para o Gemini Flash mais recente; qualquer modelo do OpenRouter pode ser usado |
+| OpenRouter | `~deepseek/deepseek-flash-latest` | Apelido que sempre aponta para o Gemini Flash mais recente; qualquer modelo do OpenRouter pode ser usado |
 
 > **Privacidade:** o texto que você traduz é enviado ao provedor escolhido (OpenRouter e o modelo que ele usar, ou Maritaca AI). Com a **IA local**, nada sai do computador. Não traduza dados sigilosos se isso não for permitido pelas políticas desses serviços. As chaves ficam em texto puro no `secrets.json`, legível só pelo seu usuário.
 

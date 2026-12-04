@@ -157,8 +157,8 @@ PROVIDERS: dict[str, Provider] = {
         base_url="https://openrouter.ai/api/v1",
         key_env="OPENROUTER_API_KEY",
         # Apelido que sempre aponta para o Gemini Flash mais recente.
-        default_model="~google/gemini-flash-latest",
-        suggested_models=("~google/gemini-flash-latest", "openrouter/auto"),
+        default_model="~deepseek/deepseek-flash-latest",
+        suggested_models=("~deepseek/deepseek-flash-latest", "openrouter/auto"),
         keys_url="https://openrouter.ai/settings/keys",
         extra_headers={"HTTP-Referer": REPO_URL, "X-Title": APP_NAME},
         models_need_key=False,
@@ -283,7 +283,7 @@ SECRET_KEYS = tuple(f"{pid}_api_key" for pid in PROVIDERS)
 # nunca escolheu outro modelo: passa a seguir o recomendado automaticamente.
 LEGACY_DEFAULT_MODELS = {
     "maritaca": ("sabia-4",),
-    "openrouter": ("~google/gemini-flash-latest",),
+    "openrouter": ("~deepseek/deepseek-flash-latest",),
 }
 
 
