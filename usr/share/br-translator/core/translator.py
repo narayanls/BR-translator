@@ -32,7 +32,7 @@ from . import secret_store
 
 APP_NAME = "BR-translator"
 APP_ID = "io.github.narayanls.br-translator"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 REPO_URL = "https://github.com/narayanls/BR-translator"
 
 AUTO = "auto"
