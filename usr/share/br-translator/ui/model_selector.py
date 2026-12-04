@@ -7,6 +7,11 @@ o provedor. Sem busca, mostra os recomendados de cada provedor, o modelo em
 uso e os usados recentemente; com busca, procura em todos os modelos
 conhecidos (catálogo atualizado diariamente, veja core/models.py).
 
+Abaixo dos recomendados de cada provedor remoto (OpenRouter e Maritaca) há o
+botão "Mostrar Todos", que expande a seção com todos os modelos do catálogo
+daquele provedor; na seção expandida ele vira "Mostrar Menos". A expansão vale
+enquanto o menu está aberto: ao reabrir, a lista volta a ficar compacta.
+
 Escolher o modelo "recomendado" de um provedor liga o modo automático: o app
 passa a seguir a recomendação quando ela mudar. Qualquer outro modelo fica
 fixo até o usuário trocar.
@@ -31,6 +36,10 @@ from .model_updates import format_refreshed  # noqa: E402
 MAX_RESULTS_PER_PROVIDER = 150
 MAX_RECENT = 8
 
+# Marcador da linha "Mostrar Todos" na lista de entradas. IDs válidos de
+# modelo nunca contêm \x00 (veja models._valid_id), então não há colisão.
+_SHOW_ALL = "\x00show-all"
+
 
 class _LocalInfo:
     """Descrição de um modelo local sugerido (no lugar de models.ModelInfo)."""
@@ -52,6 +61,7 @@ class ModelSelector(Gtk.MenuButton):
         self.cfg = window.config
         self.catalog = window.config.catalog
         self._search_source = 0
+        self._expanded: set[str] = set()   # provedores com "Mostrar Todos" ativo
 
         # Rótulo do botão: "S5  Maritaca AI ▾"
         box = Gtk.Box(spacing=6)
@@ -114,6 +124,7 @@ class ModelSelector(Gtk.MenuButton):
 
     # -- lista ---------------------------------------------------------------
     def _on_show(self, _pop):
+        self._expanded.clear()   # cada abertura começa compacta
         self.search.set_text("")
         self.rebuild()
         self.search.grab_focus()
@@ -157,6 +168,15 @@ class ModelSelector(Gtk.MenuButton):
                         add(rmid)
                 for mid in recommended:
                     add(mid, True)
+                if self._can_show_all(pid):
+                    expanded = pid in self._expanded
+                    if expanded:
+                        for info in infos:
+                            add(info.id)
+                    # O botão só aparece se houver algo a mais para mostrar
+                    # (ou, expandido, para poder recolher de novo).
+                    if expanded or any(i.id.casefold() not in seen for i in infos):
+                        out.append((pid, _SHOW_ALL, None, False))
             else:
                 count = 0
                 candidates = [*recommended, *(i.id for i in infos)]
@@ -172,6 +192,11 @@ class ModelSelector(Gtk.MenuButton):
         if "local" not in enabled and (not query or "local" in query or "gemma" in query):
             out.insert(0, ("local", "", None, False))   # "Ativar IA local…", no topo
         return out
+
+    @staticmethod
+    def _can_show_all(pid) -> bool:
+        """"Mostrar Todos" só nos provedores remotos (OpenRouter e Maritaca)."""
+        return not core.PROVIDERS[pid].local
 
     def _local_entries(self, query):
         """Modelos sugeridos da IA local gerenciada (e o .gguf próprio, se houver)."""
@@ -201,6 +226,9 @@ class ModelSelector(Gtk.MenuButton):
         entries = self._entries(query)
         current = (self.cfg["provider"], self.cfg.model(self.cfg["provider"]).casefold())
         for pid, mid, info, rec in entries:
+            if mid == _SHOW_ALL:
+                self.listbox.append(self._make_show_all_row(pid))
+                continue
             self.listbox.append(self._make_row(pid, mid, info, rec,
                                                (pid, mid.casefold()) == current))
 
@@ -244,6 +272,35 @@ class ModelSelector(Gtk.MenuButton):
         check = Gtk.Image(icon_name="object-select-symbolic", opacity=1 if selected else 0)
         hbox.append(check)
         row.set_child(hbox)
+        return row
+
+    def _make_show_all_row(self, pid):
+        """Botão "Mostrar Todos" / "Mostrar Menos" no fim da seção do provedor."""
+        row = Gtk.ListBoxRow(selectable=False)
+        row.pid, row.model_id, row.show_all = pid, "", True
+        row.add_css_class("br-show-all")
+        name = core.PROVIDERS[pid].name
+        content = Gtk.Box(spacing=6)
+        if pid in self._expanded:
+            content.append(Gtk.Image(icon_name="pan-up-symbolic"))
+            content.append(Gtk.Label(label="Mostrar Menos"))
+            tip = f"Voltar a mostrar só os recomendados do {name}"
+        else:
+            total = len(self.catalog.models(pid))
+            content.append(Gtk.Image(icon_name="pan-down-symbolic"))
+            content.append(Gtk.Label(label="Mostrar Todos"))
+            count = Gtk.Label(label=f"{total} modelos")
+            count.add_css_class("dim-label")
+            count.add_css_class("caption")
+            content.append(count)
+            tip = f"Ver todos os {total} modelos do {name}"
+        # O botão não recebe foco próprio: pelo teclado, Enter na linha faz o
+        # mesmo (veja _on_row_activated), como nas demais linhas da lista.
+        button = Gtk.Button(child=content, focusable=False, halign=Gtk.Align.START,
+                            margin_top=2, margin_bottom=2, tooltip_text=tip)
+        button.add_css_class("flat")
+        button.connect("clicked", lambda _b: self._request_toggle(row))
+        row.set_child(button)
         return row
 
     @staticmethod
@@ -302,11 +359,51 @@ class ModelSelector(Gtk.MenuButton):
             self.win.select_model(self.cfg["provider"], text)
 
     def _on_row_activated(self, _lb, row):
+        if getattr(row, "show_all", False):
+            self._request_toggle(row)   # expande/recolhe sem fechar o menu
+            return
         self.popover.popdown()
         if row.pid == "local" and not row.model_id:
             self.win.show_preferences(focus="local")
             return
         self.win.select_model(row.pid, row.model_id)
+
+    def _request_toggle(self, row):
+        # A lista é refeita fora do sinal: a linha (e o botão) que disparou o
+        # clique é destruída na reconstrução.
+        GLib.idle_add(self._toggle_show_all, row.pid, row.get_index())
+
+    def _toggle_show_all(self, pid, index):
+        if pid in self._expanded:
+            self._expanded.discard(pid)
+        else:
+            self._expanded.add(pid)
+        expanding = pid in self._expanded
+        self.rebuild()
+
+        def focus():
+            # Expandindo: a linha que estava no lugar do botão agora é o
+            # primeiro modelo novo. Recolhendo: volta ao botão do provedor.
+            # O foco faz a lista rolar até ela.
+            target = self.listbox.get_row_at_index(index) if expanding else None
+            if target is None or target.pid != pid:
+                target = self._show_all_row(pid)
+            if target is not None:
+                target.grab_focus()
+            return GLib.SOURCE_REMOVE
+
+        GLib.idle_add(focus)   # depois do layout, para a rolagem acertar
+        return GLib.SOURCE_REMOVE
+
+    def _show_all_row(self, pid):
+        i = 0
+        row = self.listbox.get_row_at_index(0)
+        while row:
+            if getattr(row, "show_all", False) and row.pid == pid:
+                return row
+            i += 1
+            row = self.listbox.get_row_at_index(i)
+        return None
 
     def _on_refresh(self, _btn):
         self.spinner.set_visible(True)

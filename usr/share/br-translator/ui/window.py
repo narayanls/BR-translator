@@ -665,7 +665,8 @@ class TranslatorWindow(Adw.ApplicationWindow):
         if self.config.get("history_enabled", True):
             self.history.add(provider=result.provider, model=result.model, source=req.source,
                              detected=result.detected, target=result.target_used,
-                             text=req.text, translation=result.text, key=key)
+                             text=req.text, translation=result.text, tone=req.tone,
+                             key=key)
         return GLib.SOURCE_REMOVE
 
     def _on_error(self, rid, message):
@@ -944,8 +945,12 @@ class TranslatorWindow(Adw.ApplicationWindow):
                        margin_top=4, margin_bottom=4)
         src = item.get("detected") or item.get("source")
         when = datetime.fromtimestamp(item.get("ts", 0)).strftime("%d/%m %H:%M")
-        meta = Gtk.Label(label=f"{core.lang_name(src)} → {core.lang_name(item.get('target'))} · {when}",
-                         xalign=0)
+        parts = [f"{core.lang_name(src)} → {core.lang_name(item.get('target'))}"]
+        tone = item.get("tone")
+        if tone in core.TONE_IDS and tone != "neutral":   # "Padrão" não precisa aparecer
+            parts.append(core.TONES[core.TONE_IDS.index(tone)][1])
+        parts.append(when)
+        meta = Gtk.Label(label=" · ".join(parts), xalign=0)
         meta.add_css_class("dim-label")
         meta.add_css_class("br-history-meta")
         text = Gtk.Label(label=" ".join(item.get("text", "").split()), xalign=0,
@@ -962,20 +967,29 @@ class TranslatorWindow(Adw.ApplicationWindow):
         item = row.item
         self.cancel_translation()
         self._cancel_auto()
+        # Traduções antigas (de antes de o tom ser gravado) não têm o campo:
+        # nesse caso o tom atual fica como está.
+        tone = item.get("tone")
+        if tone not in core.TONE_IDS:
+            tone = None
         self._suppress = True
         try:
             self.set_languages(item.get("source"), item.get("target"))
+            if tone is not None:
+                self.tone_dd.set_selected(core.TONE_IDS.index(tone))
             self.src_view.get_buffer().set_text(item.get("text", ""))
             self._set_output(item.get("translation", ""))
         finally:
             self._suppress = False
-        # Grava os idiomas e atualiza o contador SEM agendar tradução: o
+        # Grava idiomas e tom e atualiza o contador SEM agendar tradução: o
         # resultado já está na tela, e uma nova requisição custaria tokens.
         s, t = self.src_dd.get_selected(), self.tgt_dd.get_selected()
         if s != INVALID_POS and t != INVALID_POS:
             self.config["source_lang"] = self.src_codes[s]
             self.config["target_lang"] = self.tgt_codes[t]
-            self.config.save()
+        if tone is not None:
+            self.config["tone"] = tone
+        self.config.save()
         self._update_counter()
         self.status_label.set_text("Restaurado do histórico · sem nova requisição")
         self.status_label.set_tooltip_text("Clique em Traduzir para pedir uma nova versão à IA.")

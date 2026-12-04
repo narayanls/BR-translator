@@ -24,6 +24,13 @@ CSS = """
   background-color: alpha(@accent_bg_color, 0.15); color: @accent_color;
 }
 .br-controls { margin-top: 2px; }
+/* Linha do botão "Mostrar Todos" no seletor de modelos: o destaque fica só
+   no botão, não na linha inteira. */
+.navigation-sidebar > row.br-show-all,
+.navigation-sidebar > row.br-show-all:hover,
+.navigation-sidebar > row.br-show-all:active,
+.navigation-sidebar > row.br-show-all:selected { background-color: transparent; }
+.br-show-all > button { color: @accent_color; padding-left: 6px; padding-right: 10px; }
 .br-translate { padding-left: 32px; padding-right: 32px; }
 """
 

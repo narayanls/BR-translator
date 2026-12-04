@@ -457,13 +457,21 @@ class History:
         key = entry.get("key")
         # A mesma tradução consecutiva não vira outra linha no histórico, mas a
         # chave do pedido (opções diferentes, mesmo resultado) é guardada nela,
-        # para a tradução automática reaproveitar depois.
+        # para a tradução automática reaproveitar depois. O tom fica o do
+        # pedido mais recente, que é o que o usuário espera ao restaurar.
         if self.items and all(self.items[0].get(k) == entry.get(k)
                               for k in ("text", "translation", "target")):
             top = self.items[0]
             keys = self._keys(top)
+            changed = False
             if key and key not in keys:
                 top["keys"] = (keys + [key])[-self.MAX_KEYS:]
+                changed = True
+            tone = entry.get("tone")
+            if tone and top.get("tone") != tone:
+                top["tone"] = tone
+                changed = True
+            if changed:
                 self.save()
             return
         if key:
@@ -1213,7 +1221,7 @@ def cli_main(argv: Optional[list[str]] = None) -> int:
         History(limit=int(config.get("history_limit", 200))).add(
             provider=result.provider, model=result.model, source=req.source,
             detected=result.detected, target=result.target_used,
-            text=text, translation=result.text,
+            text=text, translation=result.text, tone=req.tone,
             key=request_key(req, result.provider, result.model,
                             effective_temperature(config, result.provider, result.model)))
     return 0
