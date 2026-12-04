@@ -1,5 +1,7 @@
 # BR-translator
 
+[![Downloads](https://img.shields.io/github/downloads/narayanls/BR-translator/total?label=downloads&color=brightgreen)](https://github.com/narayanls/por-ai/releases)
+
 Tradutor com inteligência artificial focado no **português**: traduz de qualquer idioma para o português e do português para outros idiomas. É uma alternativa ao Google Tradutor para o desktop Linux, feita em **Python + GTK 4 + libadwaita**, que usa modelos de IA através do **OpenRouter** ou da **Maritaca AI** (modelos Sabiá, treinados para o português do Brasil).
 
 ## Interface minimalista e intuitiva (segue tema do sistema)
