@@ -105,6 +105,12 @@ class BRTranslatorApp(Adw.Application):
     def do_activate(self):
         win = self.props.active_window
         if win is None:
+            # Uma linha só: diz qual cópia do app está rodando (pacote ou
+            # código-fonte) e como está a IA local.
+            local = ("ativada" if self.config.get("local_enabled")
+                     else "desativada (Menu → IA local…)")
+            print(f"[{core.APP_NAME}] {core.VERSION} · {APP_DIR} · IA local: {local}",
+                  flush=True)
             try:
                 win = TranslatorWindow(self)
             except Exception:  # noqa: BLE001

@@ -244,6 +244,7 @@ DEFAULTS: dict = {
     "local_ctx": 0,                   # contexto em tokens; 0 = automático
     "local_extra_args": "",           # argumentos extras do llama-server
     "local_keep_running": False,      # deixar o servidor rodando ao fechar o app
+    "local_cpu_only": False,          # GPU desligada (ligado sozinho se a GPU falhar)
     "local_timeout": 300,             # a IA local pode demorar mais que a nuvem
     "source_lang": AUTO,
     "target_lang": "pt-BR",
@@ -1165,6 +1166,9 @@ def cli_main(argv: Optional[list[str]] = None) -> int:
             from . import local_llm
             local_llm.ensure_server(
                 config, on_status=lambda msg: print(msg, file=sys.stderr, flush=True))
+            if local_llm.SERVER.notice[0]:
+                print(f"Aviso: {local_llm.SERVER.notice[0]}\n{local_llm.SERVER.notice[1]}",
+                      file=sys.stderr)
         result = translate(req, config, provider_id, args.model,
                            on_text=on_text if use_stream else None, stream=use_stream)
     except (ApiError, Cancelled) as exc:

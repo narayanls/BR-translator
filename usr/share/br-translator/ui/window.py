@@ -98,6 +98,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
 
         menu = Gio.Menu()
         menu.append("Preferências", "win.preferences")
+        menu.append("IA local…", "win.local-ai")
         menu.append("Atalhos de teclado", "win.shortcuts")
         menu.append("Verificar atualizações", "win.check-updates")
         menu.append(f"Sobre o {core.APP_NAME}", "win.about")
@@ -310,6 +311,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
         add("clear", self.clear_texts, ["<Control>l"])
         add("history", self.history_btn.popup, ["<Control>h"])
         add("preferences", self.show_preferences, ["<Control>comma"])
+        add("local-ai", lambda: self.show_preferences(focus="local"))
         add("shortcuts", self.show_shortcuts)
         add("about", self.show_about)
         add("choose-model", self.model_selector.popup, ["<Control>m"])
@@ -508,7 +510,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
         if not cfg.provider_ready(pid):
             if core.PROVIDERS[pid].local:
                 self.toast("Ative a IA local nas Preferências",
-                           button=("Configurar", "win.preferences"))
+                           button=("Configurar", "win.local-ai"))
             else:
                 self.toast(f"Configure a chave de API do {core.PROVIDERS[pid].name}",
                            button=("Configurar", "win.preferences"))
@@ -856,8 +858,8 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self.toasts.add_toast(toast)
         return toast
 
-    def show_preferences(self):
-        PreferencesDialog(self).present_for(self)
+    def show_preferences(self, focus=None):
+        PreferencesDialog(self, focus=focus).present_for(self)
 
     def show_shortcuts(self):
         body = "\n".join(f"<b>{GLib.markup_escape_text(k)}</b>   {GLib.markup_escape_text(v)}"

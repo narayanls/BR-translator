@@ -147,7 +147,7 @@ A lista da Maritaca só é consultada quando há chave de API; a do OpenRouter �
 
 ## IA local
 
-Com a IA local o texto **não sai do computador** e não há custo por tradução. Ative em **Preferências → IA local**; ela aparece no seletor de modelos como "IA local".
+Com a IA local o texto **não sai do computador** e não há custo por tradução. Para ativar, clique em **Ativar IA local…** no topo do seletor de modelos (`Ctrl + M`) ou use **Menu → IA local…**, ligue **Usar IA local** e clique em **Salvar**. Os modelos passam a aparecer no seletor, na seção "IA local".
 
 **Como cabe numa GPU de 4 a 8 GB:** o Gemma 4 26B A4B é um modelo *Mixture-of-Experts*: tem ~25 bilhões de parâmetros, mas usa só ~4 bilhões por token. O arquivo Q4_K_M tem 17 GB, mas os pesos dos especialistas (~86% dele) podem ficar na RAM, processados pela CPU, enquanto a atenção e o cache ficam na GPU. O app calcula sozinho quantas camadas de especialistas mandar para a RAM (`--n-cpu-moe` do llama.cpp) conforme a VRAM livre.
 
@@ -319,6 +319,7 @@ O prompt pede ao modelo que traduza apenas o texto entre `<text>` e `</text>`, s
 - **IA local: "llama-server não encontrado"**: instale o llama.cpp (veja [IA local](#ia-local)) ou informe o caminho em Preferências → IA local → Avançado.
 - **IA local: "Faltou memória de vídeo"**: feche programas que usam a GPU, reduza o contexto ou aumente `--n-cpu-moe` nos argumentos extras (ex.: `--n-cpu-moe 26`).
 - **IA local: "llama.cpp antigo demais para o Gemma 4"**: atualize o llama.cpp.
+- **IA local: "A GPU falhou com o llama.cpp"** (ex.: `ROCm error: device kernel image is invalid`): o backend de GPU do llama.cpp instalado não roda na sua placa (pacote compilado para outra arquitetura, ou ROCm sem suporte a ela). O app passa a usar só a CPU para a tradução funcionar. Para voltar a usar a GPU, instale o `llama.cpp-vulkan` (funciona em qualquer GPU AMD, inclusive integradas como a Radeon 8060S/gfx1151) ou corrija o ROCm, e desligue **Usar só a CPU** em Preferências → IA local → Avançado. A arquitetura da placa (gfx…) aparece em **Verificar este computador**.
 - **Erro ao carregar GTK**: instale os pacotes da seção [Requisitos](#requisitos). O modo `--cli` funciona mesmo sem GTK.
 
 ## Licença

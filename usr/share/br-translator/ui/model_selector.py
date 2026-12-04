@@ -11,7 +11,8 @@ Escolher o modelo "recomendado" de um provedor liga o modo automático: o app
 passa a seguir a recomendação quando ela mudar. Qualquer outro modelo fica
 fixo até o usuário trocar.
 
-A IA local só aparece depois de ativada nas Preferências. No modo gerenciado
+A seção "IA local" aparece sempre: desativada, mostra uma linha "Ativar IA
+local…" que abre as Preferências nesse grupo. Ativada, no modo gerenciado
 (llama.cpp iniciado pelo app) a lista mostra os modelos sugeridos, baixados ou
 não; no modo "servidor próprio", os modelos que o servidor informa.
 """
@@ -134,6 +135,7 @@ class ModelSelector(Gtk.MenuButton):
                 continue
             infos = self.catalog.models(pid)
             by_id = {i.id.casefold(): i for i in infos}
+            # (IA local desativada: linha de atalho no fim, ver abaixo)
             default = self.catalog.default_model(pid)
             recommended = self.catalog.recommended(pid)
             seen = set()
@@ -167,6 +169,8 @@ class ModelSelector(Gtk.MenuButton):
                         count += len(seen) - before
                         if count >= MAX_RESULTS_PER_PROVIDER:
                             break
+        if "local" not in enabled and (not query or "local" in query or "gemma" in query):
+            out.insert(0, ("local", "", None, False))   # "Ativar IA local…", no topo
         return out
 
     def _local_entries(self, query):
@@ -213,6 +217,8 @@ class ModelSelector(Gtk.MenuButton):
     def _make_row(self, pid, mid, info, recommended, selected):
         row = Gtk.ListBoxRow()
         row.pid, row.model_id = pid, mid
+        if pid == "local" and not mid:
+            return self._make_enable_local_row(row)
         hbox = Gtk.Box(spacing=8, margin_top=3, margin_bottom=3)
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
         title_box = Gtk.Box(spacing=6)
@@ -240,13 +246,31 @@ class ModelSelector(Gtk.MenuButton):
         row.set_child(hbox)
         return row
 
+    @staticmethod
+    def _make_enable_local_row(row):
+        hbox = Gtk.Box(spacing=8, margin_top=3, margin_bottom=3)
+        vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
+        title = Gtk.Label(label="Ativar IA local…", xalign=0)
+        sub = Gtk.Label(label="Gemma 4 no seu computador, sem internet · veja se o PC dá conta",
+                        xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        sub.add_css_class("dim-label")
+        sub.add_css_class("caption")
+        vbox.append(title)
+        vbox.append(sub)
+        hbox.append(vbox)
+        hbox.append(Gtk.Image(icon_name="go-next-symbolic"))
+        row.set_child(hbox)
+        return row
+
     def _header_func(self, row, before):
         if before is not None and before.pid == row.pid:
             row.set_header(None)
             return
         prov = core.PROVIDERS[row.pid]
         text = prov.name
-        if prov.local:
+        if prov.local and not self.cfg.get("local_enabled"):
+            text += " — desativada"
+        elif prov.local:
             text += f" — {self.win.local.short_state()}"
         elif prov.models_need_key and not self.cfg.api_key(row.pid):
             text += " — sem chave de API"
@@ -279,6 +303,9 @@ class ModelSelector(Gtk.MenuButton):
 
     def _on_row_activated(self, _lb, row):
         self.popover.popdown()
+        if row.pid == "local" and not row.model_id:
+            self.win.show_preferences(focus="local")
+            return
         self.win.select_model(row.pid, row.model_id)
 
     def _on_refresh(self, _btn):

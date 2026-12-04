@@ -244,6 +244,7 @@ class Gpu:
     vendor: str                 # "nvidia" | "amd" | "intel"
     vram_total: int             # bytes
     vram_free: Optional[int] = None
+    arch: str = ""              # NVIDIA: compute capability (ex.: "8.6")
 
     @property
     def usable(self) -> int:
@@ -260,6 +261,7 @@ class Hardware:
     ram_available: int = 0
     cpu_threads: int = 1
     cpu_cores: int = 1
+    amd_targets: List[str] = field(default_factory=list)   # ex.: ["gfx1151 (integrada)"]
 
     @property
     def gpu(self) -> Optional[Gpu]:
@@ -278,15 +280,46 @@ def _run(cmd: List[str], timeout: float = 8) -> str:
 def _nvidia_gpus() -> List[Gpu]:
     if not shutil.which("nvidia-smi"):
         return []
-    out = _run(["nvidia-smi", "--query-gpu=name,memory.total,memory.free",
+    out = _run(["nvidia-smi", "--query-gpu=name,memory.total,memory.free,compute_cap",
                 "--format=csv,noheader,nounits"])
+    if "compute_cap" in out or "Field" in out:   # driver antigo sem compute_cap
+        out = _run(["nvidia-smi", "--query-gpu=name,memory.total,memory.free",
+                    "--format=csv,noheader,nounits"])
     gpus = []
     for line in out.splitlines():
         parts = [p.strip() for p in line.split(",")]
-        if len(parts) == 3 and parts[1].isdigit():
+        if len(parts) >= 3 and parts[1].isdigit():
             free = int(parts[2]) * 1024 ** 2 if parts[2].isdigit() else None
-            gpus.append(Gpu(parts[0], "nvidia", int(parts[1]) * 1024 ** 2, free))
+            arch = parts[3] if len(parts) > 3 else ""
+            gpus.append(Gpu(parts[0], "nvidia", int(parts[1]) * 1024 ** 2, free, arch))
     return gpus
+
+
+def _amd_targets() -> List[str]:
+    """Arquiteturas AMD (gfx…) pelo KFD, o mesmo que o ROCm enxerga.
+
+    gfx_target_version 110501 → gfx1151; 90010 → gfx90a. Nós que também têm
+    núcleos de CPU são APUs (GPU integrada, memória compartilhada)."""
+    out = []
+    try:
+        nodes = sorted(Path("/sys/class/kfd/kfd/topology/nodes").glob("*/properties"))
+    except OSError:
+        return out
+    for props in nodes:
+        try:
+            text = props.read_text()
+        except OSError:
+            continue
+        m = re.search(r"^gfx_target_version\s+(\d+)", text, re.M)
+        if not m or int(m.group(1)) <= 0:
+            continue
+        v = int(m.group(1))
+        name = f"gfx{v // 10000}{(v // 100) % 100:x}{v % 100:x}"
+        cpu = re.search(r"^cpu_cores_count\s+(\d+)", text, re.M)
+        if cpu and int(cpu.group(1)) > 0:
+            name += " (integrada)"
+        out.append(name)
+    return out
 
 
 def _drm_gpus() -> List[Gpu]:
@@ -369,7 +402,8 @@ def detect_hardware(refresh: bool = False) -> Hardware:
         for g in gpus:
             g.vram_free = None
     hw = Hardware(gpus=gpus, ram_total=total, ram_available=avail,
-                  cpu_threads=os.cpu_count() or 1, cpu_cores=_physical_cores())
+                  cpu_threads=os.cpu_count() or 1, cpu_cores=_physical_cores(),
+                  amd_targets=_amd_targets())
     _hw_cache = (time.monotonic(), hw)
     return hw
 
@@ -405,6 +439,7 @@ class LaunchPlan:
     speed: str = ""
     slow: bool = False         # modelo denso só em parte (ou nada) na GPU
     gpu_fraction: float = 0.0  # fração das camadas na GPU (densos)
+    cpu_only: bool = False     # GPU desligada (--device none)
 
     @property
     def verdict_label(self) -> str:
@@ -416,6 +451,10 @@ class LaunchPlan:
         cmd = [binary.path, "-m", str(self.path), "--alias", self.alias,
                "--host", HOST, "--port", str(port), "-c", str(self.ctx),
                "-np", "1", "-ngl", str(self.gpu_layers), "-t", str(max(1, threads))]
+        if self.cpu_only and binary.has("--device"):
+            # Sem isto, mesmo com -ngl 0 o llama.cpp manda partes do cálculo
+            # para a GPU (e um backend de GPU quebrado derruba o servidor).
+            cmd += ["--device", "none"]
         if binary.has("--jinja"):
             cmd.append("--jinja")
         if binary.has("--chat-template-kwargs"):
@@ -435,7 +474,8 @@ class LaunchPlan:
 
 
 def make_plan(hw: Hardware, model_path, alias: str = "", size: int = 0,
-              moe: Optional[bool] = None, layers: int = 0, ctx: int = 0) -> LaunchPlan:
+              moe: Optional[bool] = None, layers: int = 0, ctx: int = 0,
+              cpu_only: bool = False) -> LaunchPlan:
     """Calcula -ngl / --n-cpu-moe para caber na VRAM e avalia a RAM.
 
     model_path pode ainda não existir (plano antes do download): nesse caso
@@ -452,13 +492,14 @@ def make_plan(hw: Hardware, model_path, alias: str = "", size: int = 0,
     alias = alias or path.stem.lower()
 
     F = size / GB
-    gpu = hw.gpu
+    gpu = None if cpu_only else hw.gpu
     budget = (gpu.usable / GB - SAFETY_GB) if gpu else 0.0
     if not ctx:
         ctx = 8192 if budget >= 4.5 or not gpu else 4096
     kv = KV_GB_PER_1K * ctx / 1024
     compute = 0.6 if ctx <= 4096 else 0.8
-    plan = LaunchPlan(alias=alias, path=path, size=size, moe=moe, layers=layers, ctx=ctx)
+    plan = LaunchPlan(alias=alias, path=path, size=size, moe=moe, layers=layers, ctx=ctx,
+                      cpu_only=cpu_only)
     minimum_vram = 0.0
 
     if moe:
@@ -481,7 +522,8 @@ def make_plan(hw: Hardware, model_path, alias: str = "", size: int = 0,
             plan.gpu_layers = 0
             plan.ram_needed = F + kv + 1.5
             plan.speed = "~5-8 tokens/s: só na CPU"
-            plan.notes.append("Sem GPU utilizável (ou com pouca VRAM livre): roda só na CPU.")
+            plan.notes.append("GPU desligada (“Usar só a CPU”)." if cpu_only else
+                              "Sem GPU utilizável (ou com pouca VRAM livre): roda só na CPU.")
     else:
         per_layer = F * 0.92 / layers
         minimum_vram = kv + compute + per_layer
@@ -521,9 +563,10 @@ def make_plan(hw: Hardware, model_path, alias: str = "", size: int = 0,
     return plan
 
 
-def plan_for_preset(hw: Hardware, model: LocalModel, ctx: int = 0) -> LaunchPlan:
+def plan_for_preset(hw: Hardware, model: LocalModel, ctx: int = 0,
+                    cpu_only: bool = False) -> LaunchPlan:
     return make_plan(hw, model.path, alias=model.id, size=model.size, moe=model.moe,
-                     layers=model.layers, ctx=ctx)
+                     layers=model.layers, ctx=ctx, cpu_only=cpu_only)
 
 
 def recommend(hw: Hardware, ctx: int = 0) -> List[Tuple[LocalModel, LaunchPlan]]:
@@ -660,6 +703,15 @@ def port_in_use(port: int) -> bool:
 # ---------------------------------------------------------------------------
 # Servidor gerenciado
 # ---------------------------------------------------------------------------
+class LocalStartError(ApiError):
+    """O llama-server parou ao iniciar. kind: "gpu" (backend de GPU quebrado),
+    "oom", "arch", "port", "args", "model" ou ""; details: fim do registro."""
+
+    def __init__(self, message: str, kind: str = "", details: str = ""):
+        super().__init__(message)
+        self.kind, self.details = kind, details
+
+
 _FRIENDLY_ERRORS = [
     (r"unknown (model )?architecture",
      "Este llama.cpp é antigo demais para o Gemma 4: atualize o llama.cpp."),
@@ -676,11 +728,68 @@ _FRIENDLY_ERRORS = [
 ]
 
 
-def friendly_error(log: str) -> str:
-    for pattern, message in _FRIENDLY_ERRORS:
+_KINDS = ["arch", "oom", "port", "args", "model"]
+
+# Backend de GPU que não funciona nesta placa (kernels compilados para outra
+# arquitetura, ROCm/CUDA sem suporte, Vulkan perdendo o dispositivo...).
+_GPU_FAILURE = re.compile(
+    r"device kernel image is invalid|invalid device function|no kernel image is available"
+    r"|hipErrorNoBinaryForGpu|NoBinaryForGpu|cudaErrorNoKernelImage|no ROCm-capable device"
+    r"|(ROCm|CUDA|HIP) error|ggml_cuda_error|ErrorDeviceLost|vk::DeviceLostError", re.I)
+
+
+def _gpu_failure_message(log: str, hw: Optional[Hardware] = None) -> str:
+    backend = ("ROCm" if re.search(r"ROCm|hip", log) else
+               "CUDA" if "CUDA" in log else "Vulkan" if re.search(r"vulkan|vk::", log, re.I)
+               else "GPU")
+    m = re.search(r"((ROCm|CUDA|HIP) error: [^\n]+)", log)
+    cause = m.group(1).strip() if m else ""
+    pkg = re.search(r"/(llama\.cpp[\w.+-]*)/src/", log)
+    where = f"o pacote {pkg.group(1)}" if pkg else "este llama.cpp"
+    gpu = ""
+    if hw is not None:
+        if backend == "ROCm" and hw.amd_targets:
+            gpu = ", ".join(hw.amd_targets)
+        elif hw.gpu:
+            gpu = hw.gpu.name + (f", compute {hw.gpu.arch}" if hw.gpu.arch else "")
+    text = f"A GPU falhou com {where} ({backend}{': ' + cause if cause else ''}). "
+    targets = [t.split()[0] for t in (hw.amd_targets if hw else [])]
+    same = pkg and any(t in pkg.group(1) for t in targets)
+    if backend == "ROCm" and same:
+        # Pacote feito para a mesma arquitetura da placa (ex.: llama.cpp-gfx1151
+        # numa gfx1151): o problema está no ROCm, não na escolha do pacote.
+        text += (f"O pacote foi feito para a arquitetura da sua placa ({gpu}), então o "
+                 "problema costuma ser o ROCm: versão instalada sem suporte completo a "
+                 "ela, ou diferente da usada para compilar o pacote. Soluções: atualizar o "
+                 "ROCm e recompilar o pacote, ou usar o llama.cpp-vulkan (funciona em "
+                 "qualquer GPU AMD, inclusive integradas).")
+    elif backend == "ROCm":
+        text += (f"Os kernels de GPU dele não rodam na sua placa{f' ({gpu})' if gpu else ''}: "
+                 "o pacote foi compilado para outra arquitetura, ou o ROCm instalado não "
+                 "suporta a placa. Soluções: instalar o llama.cpp-vulkan (funciona em "
+                 "qualquer GPU AMD, inclusive integradas); recompilar o pacote ROCm para a "
+                 "arquitetura acima; ou atualizar o ROCm.")
+    else:
+        text += (f"Os kernels de GPU dele não rodam na sua placa{f' ({gpu})' if gpu else ''}. "
+                 "Solução: instalar a variante do llama.cpp certa para a placa (ou a Vulkan).")
+    return text
+
+
+def classify_error(log: str, hw: Optional[Hardware] = None) -> Tuple[str, str]:
+    """(tipo, mensagem) a partir do registro do llama-server."""
+    for kind, (pattern, message) in zip(_KINDS[:2], _FRIENDLY_ERRORS[:2]):
         if re.search(pattern, log, re.I):
-            return message
-    return "O servidor de IA local parou ao iniciar."
+            return kind, message
+    if _GPU_FAILURE.search(log):
+        return "gpu", _gpu_failure_message(log, hw)
+    for kind, (pattern, message) in zip(_KINDS[2:], _FRIENDLY_ERRORS[2:]):
+        if re.search(pattern, log, re.I):
+            return kind, message
+    return "", "O servidor de IA local parou ao iniciar."
+
+
+def friendly_error(log: str) -> str:
+    return classify_error(log)[1]
 
 
 class LocalServer:
@@ -693,6 +802,8 @@ class LocalServer:
         self.port = DEFAULT_PORT
         self.command: List[str] = []
         self.keep_running = False
+        self.notice: Tuple[str, str] = ("", "")   # aviso para a interface (texto, detalhes)
+        self.last_error_log = ""
 
     @property
     def running(self) -> bool:
@@ -716,9 +827,13 @@ class LocalServer:
             try:
                 log.write("$ " + shlex.join(self.command) + "\n\n")
                 log.flush()
+                env = None
+                if plan.cpu_only and not binary.has("--device"):
+                    # llama.cpp antigo, sem --device: esconde as GPUs do processo.
+                    env = dict(os.environ, CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="-1")
                 self.proc = subprocess.Popen(self.command, stdin=subprocess.DEVNULL,
                                              stdout=log, stderr=subprocess.STDOUT,
-                                             start_new_session=True)
+                                             start_new_session=True, env=env)
             except OSError as exc:
                 raise ApiError(f"Não foi possível iniciar o llama-server: {exc}") from None
             finally:
@@ -732,7 +847,8 @@ class LocalServer:
 
     def wait_ready(self, timeout: float = 900,
                    is_cancelled: Optional[Callable[[], bool]] = None,
-                   on_status: Optional[Callable[[str], None]] = None) -> None:
+                   on_status: Optional[Callable[[str], None]] = None,
+                   hw: Optional[Hardware] = None) -> None:
         """Espera o modelo carregar (17 GB num HD lento podem levar minutos)."""
         start = time.monotonic()
         last = ""
@@ -740,8 +856,11 @@ class LocalServer:
             if is_cancelled and is_cancelled():
                 raise Cancelled()
             if not self.running:
-                tail = self.log_tail()
-                raise ApiError(friendly_error(tail) + f"\nRegistro: {LOG_FILE}")
+                full = self.log_tail(400)
+                kind, message = classify_error(full, hw)
+                self.last_error_log = self.log_tail(80)
+                raise LocalStartError(message + f"\nRegistro: {LOG_FILE}", kind,
+                                      self.last_error_log)
             status = server_status(self.base_url, timeout=2)
             if status == "ready":
                 return
@@ -863,13 +982,16 @@ def current_alias(config) -> str:
     return auto_choice()
 
 
-def plan_from_config(config, hw: Optional[Hardware] = None) -> LaunchPlan:
+def plan_from_config(config, hw: Optional[Hardware] = None,
+                     cpu_only: Optional[bool] = None) -> LaunchPlan:
     hw = hw or detect_hardware()
     alias, path, model = selected_model(config, hw)
     ctx = int(config.get("local_ctx") or 0)
+    if cpu_only is None:
+        cpu_only = bool(config.get("local_cpu_only"))
     if model:
-        return plan_for_preset(hw, model, ctx)
-    return make_plan(hw, path, alias=alias, ctx=ctx)
+        return plan_for_preset(hw, model, ctx, cpu_only)
+    return make_plan(hw, path, alias=alias, ctx=ctx, cpu_only=cpu_only)
 
 
 def ensure_server(config, is_cancelled: Optional[Callable[[], bool]] = None,
@@ -917,12 +1039,41 @@ def ensure_server(config, is_cancelled: Optional[Callable[[], bool]] = None,
     if not path.is_file():
         raise ApiError(f"O modelo {alias} ainda não foi baixado: use Preferências → "
                        "IA local → Baixar, ou br-translator --cli --ia-local-baixar.")
+    SERVER.notice = ("", "")
     plan = plan_from_config(config, hw)
     if on_status:
         on_status(f"Iniciando a IA local ({alias})…")
-    threads = hw.cpu_cores if plan.cpu_moe or not plan.gpu_layers else min(hw.cpu_cores, 4)
-    SERVER.start(binary, plan, port, threads, config.get("local_extra_args", ""))
-    SERVER.wait_ready(is_cancelled=is_cancelled, on_status=on_status)
+
+    def launch(p: LaunchPlan) -> None:
+        threads = hw.cpu_cores if p.cpu_moe or not p.gpu_layers else min(hw.cpu_cores, 4)
+        SERVER.start(binary, p, port, threads, config.get("local_extra_args", ""))
+        SERVER.wait_ready(is_cancelled=is_cancelled, on_status=on_status, hw=hw)
+
+    try:
+        launch(plan)
+    except LocalStartError as exc:
+        if exc.kind != "gpu" or plan.cpu_only:
+            raise
+        # A GPU não funciona com este llama.cpp: tenta de novo só com a CPU,
+        # para a tradução sair, e guarda a escolha (evita repetir a falha a
+        # cada abertura). O usuário desliga depois de corrigir o llama.cpp.
+        gpu_message = str(exc).split("\nRegistro:")[0]
+        gpu_log = exc.details
+        if on_status:
+            on_status("A GPU falhou; iniciando a IA local só com a CPU…")
+        try:
+            launch(plan_from_config(config, hw, cpu_only=True))
+        except LocalStartError as exc2:
+            raise LocalStartError(f"{gpu_message}\nTambém não iniciou só com a CPU: "
+                                  f"{exc2}", "gpu", gpu_log) from None
+        config["local_cpu_only"] = True
+        config.save()
+        SERVER.notice = (
+            "A GPU falhou com o llama.cpp; usando só a CPU (mais lenta)",
+            f"{gpu_message}\n\nPara a tradução funcionar, a IA local passou a usar só a "
+            "CPU. Depois de corrigir o llama.cpp, desligue “Usar só a CPU” em "
+            "Preferências → IA local → Avançado."
+            f"\n\n--- registro da tentativa com GPU ---\n{gpu_log}")
     return alias
 
 
@@ -1029,12 +1180,25 @@ def diagnose(config) -> str:
         lines.append("GPU: nenhuma GPU NVIDIA/AMD com VRAM dedicada encontrada")
     lines.append(f"RAM: {human_size(hw.ram_total)} ({human_size(hw.ram_available)} disponíveis)")
     lines.append(f"CPU: {hw.cpu_cores} núcleos / {hw.cpu_threads} threads")
+    if hw.amd_targets:
+        lines.append("Arquitetura AMD (ROCm): " + ", ".join(hw.amd_targets))
+    for g in hw.gpus:
+        if g.arch:
+            lines.append(f"{g.name}: compute capability {g.arch} (CUDA)")
+    if config.get("local_cpu_only"):
+        lines.append("GPU desligada para a IA local (“Usar só a CPU” nas Preferências)")
 
     lines += ["", "== Programas =="]
     binary = find_llama_server(config.get("local_server_path", ""), refresh=True)
     if binary:
         moe = "sim" if binary.has("--n-cpu-moe") else "não (usa -ot)"
         lines.append(f"llama-server: {binary.display} · --n-cpu-moe: {moe}")
+        if binary.has("--list-devices"):
+            out = _run([binary.path, "--list-devices"], timeout=30)
+            devices = [ln.strip() for ln in out.splitlines()
+                       if re.match(r"\s*(ROCm|CUDA|Vulkan|SYCL|Metal|BLAS|CPU)\d*\s*:", ln)]
+            lines.append("  dispositivos do llama.cpp: " + ("; ".join(devices) if devices else
+                         "nenhuma GPU (" + (out.strip().splitlines() or ["?"])[-1][:160] + ")"))
     else:
         text, cmd = llama_install_help()
         lines.append(f"llama-server: não encontrado. {text}\n  {cmd}")
@@ -1059,6 +1223,8 @@ def diagnose(config) -> str:
 
     plan = plan_from_config(config, hw)
     lines += ["", "== Comando que o app usará =="]
+    if plan.cpu_only:
+        lines.append("(só CPU: “Usar só a CPU” está ligado)")
     fake = binary or ServerBinary("llama-server")
     threads = hw.cpu_cores
     lines.append(shlex.join(plan.args(fake, int(config.get("local_port") or DEFAULT_PORT),

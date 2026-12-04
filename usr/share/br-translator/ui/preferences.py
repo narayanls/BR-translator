@@ -49,7 +49,7 @@ _Base = Adw.Dialog if _HAS_DIALOG else Adw.Window
 
 
 class PreferencesDialog(_Base):
-    def __init__(self, window: Adw.ApplicationWindow):
+    def __init__(self, window: Adw.ApplicationWindow, focus=None):
         super().__init__()
         self.win = window
         self.cfg = window.config
@@ -78,12 +78,13 @@ class PreferencesDialog(_Base):
 
         page = Adw.PreferencesPage()
         page.add(self._translation_group())
+        # IA local logo no começo: é uma forma de traduzir, como os provedores.
+        self._local = LocalPreferencesGroup(self)
+        page.add(self._local.group)
         page.add(self._appearance_group())
         page.add(self._speech_group())
         for pid in core.REMOTE_PROVIDER_IDS:
             page.add(self._provider_group(pid))
-        self._local = LocalPreferencesGroup(self)
-        page.add(self._local.group)
         page.add(self._history_group())
         page.add(self._updates_group())
 
@@ -96,6 +97,10 @@ class PreferencesDialog(_Base):
             Gtk.ShortcutTrigger.parse_string("<Control>s"),
             Gtk.CallbackAction.new(lambda *_: (self.save() if self._dirty else None, True)[1])))
         view.add_controller(shortcut)
+
+        if focus == "local":
+            # Rola até o grupo e põe o foco em "Usar IA local".
+            self.connect("map", lambda *_: GLib.idle_add(self._local.focus))
 
         if _HAS_DIALOG:
             self.set_child(view)
@@ -159,14 +164,15 @@ class PreferencesDialog(_Base):
         self._pending_keys.clear()
         self._update_dirty()
         self.win.sync_from_config()
-        self.win.local.on_settings_changed(local_keys)  # reinicia/para o servidor local
+        local_toast = self.win.local.on_settings_changed(local_keys)  # reinicia/para o servidor
 
         # Chave nova: baixa já a lista de modelos daquele provedor.
         refresh = [pid for pid in changed_keys if self.cfg.api_key(pid)]
         if refresh:
             self.win.models.refresh(manual=False, providers=refresh, recommendations=False)
 
-        self.win.toast("Preferências salvas")
+        if not local_toast:
+            self.win.toast("Preferências salvas")
         self._force_close()
 
     def _force_close(self):

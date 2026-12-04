@@ -30,7 +30,7 @@ from .utils import new_alert, open_uri, present_alert  # noqa: E402
 
 # Preferências que mudam o processo do llama-server (exigem reiniciá-lo).
 RESTART_KEYS = {"local_backend", "local_preset", "local_model_file", "local_server_path",
-                "local_ctx", "local_extra_args", "local_port"}
+                "local_ctx", "local_extra_args", "local_port", "local_cpu_only"}
 
 STATE_LABELS = {
     "stopped": "parado",
@@ -128,7 +128,14 @@ class LocalAIController:
         if job != self._job:
             return GLib.SOURCE_REMOVE
         self.alias = alias
-        self._set_state("ready", f"Pronto: {alias}")
+        cpu = " (só CPU)" if local_llm.SERVER.plan and local_llm.SERVER.plan.cpu_only else ""
+        self._set_state("ready", f"Pronto: {alias}{cpu}")
+        notice, details = local_llm.SERVER.notice
+        if notice:
+            local_llm.SERVER.notice = ("", "")
+            body, _sep, log = details.partition("\n\n--- registro")
+            self.win.toast(notice, timeout=0, on_click=("Detalhes", lambda: show_text_dialog(
+                self.win, "A GPU falhou com o llama.cpp", body, "--- registro" + log)))
         waiters, self._waiters = self._waiters, []
         for on_ready, _on_error in waiters:
             if on_ready:
@@ -186,11 +193,16 @@ class LocalAIController:
         if not local_llm.SERVER.keep_running:
             local_llm.SERVER.stop(timeout=3)
 
-    def on_settings_changed(self, keys):
-        """Chamado pelas Preferências depois de salvar."""
+    def on_settings_changed(self, keys) -> bool:
+        """Chamado pelas Preferências depois de salvar. Devolve True se já
+        mostrou um aviso (no lugar do "Preferências salvas")."""
         keys = set(keys)
         if not keys:
-            return
+            return False
+        if "local_enabled" in keys and self.cfg.get("local_enabled"):
+            self.win.toast("IA local ativada: escolha o modelo em “IA local” no seletor",
+                           button=("Escolher", "win.choose-model"), timeout=8)
+            return True
         if not self.cfg.get("local_enabled"):
             if local_llm.SERVER.running or self.state != "stopped":
                 self.stop()
@@ -200,7 +212,7 @@ class LocalAIController:
                 self.cfg["provider"] = fallback
                 self.cfg.save()
                 self.win.sync_from_config()
-            return
+            return False
         if keys & RESTART_KEYS and (self.state in ("ready", "starting")
                                      or local_llm.SERVER.running):
             if self.cfg.local_managed():
@@ -210,6 +222,7 @@ class LocalAIController:
         if not self.cfg.local_managed() and keys & {"local_backend", "local_base_url",
                                                     "local_enabled"}:
             self.win.models.refresh(manual=False, providers=["local"], recommendations=False)
+        return False
 
     # -- avisos ------------------------------------------------------------------
     def show_error(self, message):
@@ -222,10 +235,12 @@ class LocalAIController:
                            on_click=("Baixar", lambda: self.download(self._wanted_preset())))
         else:
             first = message.splitlines()[0]
+            if len(first) > 140:
+                first = first[:first.find(". ", 60) + 1 or 140] or first[:140]
+            log = local_llm.SERVER.last_error_log or local_llm.LocalServer.log_tail(60)
             self.win.toast(first, timeout=12,
                            on_click=("Detalhes", lambda: show_text_dialog(
-                               self.win, "IA local", message,
-                               local_llm.LocalServer.log_tail(60))))
+                               self.win, "IA local", message, log)))
 
     def _wanted_preset(self):
         model = local_llm.preset(self.cfg.get("local_preset"))
@@ -475,7 +490,9 @@ class LocalPreferencesGroup:
         p, g = self.prefs, self.group
 
         enable = Adw.SwitchRow(title="Usar IA local",
-                               subtitle="Aparece no seletor de modelos como “IA local”")
+                               subtitle="Ligue e clique em Salvar: os modelos aparecem no "
+                                        "seletor (Ctrl+M) em “IA local”")
+        self.enable_row = enable
         enable.set_active(bool(self.cfg.get("local_enabled")))
         enable.connect("notify::active", lambda r, _p: p._set("local_enabled", r.get_active()))
         g.add(enable)
@@ -575,6 +592,12 @@ class LocalPreferencesGroup:
         extra.set_text(self.cfg.get("local_extra_args", ""))
         extra.connect("changed", lambda r: p._set("local_extra_args", r.get_text().strip()))
         adv.add_row(extra)
+        cpu = Adw.SwitchRow(title="Usar só a CPU (sem GPU)",
+                            subtitle="Liga sozinho se a GPU falhar com o llama.cpp instalado; "
+                                     "desligue depois de corrigir")
+        cpu.set_active(bool(self.cfg.get("local_cpu_only")))
+        cpu.connect("notify::active", lambda r, _p: p._set("local_cpu_only", r.get_active()))
+        adv.add_row(cpu)
         keep = Adw.SwitchRow(title="Manter o servidor rodando ao fechar o app",
                              subtitle="Abre mais rápido da próxima vez, mas segura a RAM e a VRAM")
         keep.set_active(bool(self.cfg.get("local_keep_running")))
@@ -613,6 +636,10 @@ class LocalPreferencesGroup:
         factory.connect("setup", setup)
         factory.connect("bind", bind)
         return factory
+
+    def focus(self):
+        self.enable_row.grab_focus()
+        return GLib.SOURCE_REMOVE
 
     def dispose(self):
         """O diálogo fechou: para de acompanhar o estado do servidor."""
