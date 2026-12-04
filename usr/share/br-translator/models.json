@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-12-02",
+  "updated": "2026-12-04",
   "providers": {
     "maritaca": {
       "default": "S5",
@@ -29,6 +29,20 @@
       "recommended": [
         "~google/gemini-flash-latest",
         "openrouter/auto"
+      ],
+      "replacements": {},
+      "fixed_temperature": {}
+    },
+    "local": {
+      "default": "gemma-4-26b-a4b",
+      "recommended": [
+        "gemma-4-26b-a4b",
+        "gemma-4-26b-a4b-iq4xs",
+        "gemma-4-e4b",
+        "gemma-4-e2b",
+        "gemma4:26b",
+        "gemma4:e4b",
+        "gemma4:e2b"
       ],
       "replacements": {},
       "fixed_temperature": {}

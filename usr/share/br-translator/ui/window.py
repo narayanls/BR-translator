@@ -15,6 +15,7 @@ import core  # noqa: E402
 
 from core import tts, updater  # noqa: E402
 
+from .local_ai import LocalAIController  # noqa: E402
 from .model_selector import ModelSelector, remember_recent  # noqa: E402
 from .model_updates import ModelUpdateManager  # noqa: E402
 from .preferences import PreferencesDialog  # noqa: E402
@@ -63,6 +64,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self._current_key = ""
         self._actions = {}
         self._detected = ("", None)  # (texto original, idioma detectado pela IA)
+        self._local_retried = False  # já reiniciou a IA local nesta tradução?
 
         self.src_codes = [core.AUTO] + [c for c, _n, _p in core.LANGUAGES]
         self.tgt_codes = [c for c, _n, _p in core.LANGUAGES]
@@ -70,9 +72,11 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self.updates = UpdateManager(self)
         self.models = ModelUpdateManager(self)
         self.speech = SpeechController(self)  # botões "Ouvir" (Piper)
+        self.local = LocalAIController(self)    # IA local (llama.cpp/Ollama)
 
         self._build_ui()
         self._setup_actions()
+        self.local.add_listener(self._on_local_state)
         self.sync_from_config()
         self.connect("close-request", self._on_close_request)
         self.src_view.grab_focus()
@@ -362,6 +366,9 @@ class TranslatorWindow(Adw.ApplicationWindow):
         """Chamado pelo seletor: o modelo escolhido define o provedor. O
         recomendado liga o modo automático (segue as próximas recomendações)."""
         catalog = self.config.catalog
+        if pid == "local" and self.config.local_managed():
+            self._select_local_preset(model)
+            return
         auto = model.casefold() == catalog.default_model(pid).casefold()
         self.config["provider"] = pid
         self.config.set_model(pid, model, auto=auto)
@@ -371,11 +378,34 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self.config.save()
         self.model_selector.update_label()
         self._update_temperature_lock()
-        if not self.config.api_key(pid):
+        if not self.config.provider_ready(pid):
             self.toast(f"Configure a chave de API do {core.PROVIDERS[pid].name}",
                        button=("Configurar", "win.preferences"))
         elif catalog.is_available(pid, model) is False:
             self.toast(f"{model} não aparece na lista atual do {core.PROVIDERS[pid].name}")
+        self._maybe_auto(300)
+
+    def _select_local_preset(self, model_id):
+        """Modo gerenciado: o "modelo" é um dos modelos sugeridos (ou o .gguf próprio)."""
+        from core import local_llm
+        cfg = self.config
+        previous = cfg.model("local") if cfg["provider"] == "local" else ""
+        cfg["provider"] = "local"
+        preset = local_llm.preset(model_id)
+        if preset is not None:
+            cfg["local_preset"] = preset.id
+            cfg["local_model_file"] = ""
+        remember_recent(cfg, "local", model_id)
+        cfg.save()
+        self.model_selector.update_label()
+        self._update_temperature_lock()
+        if preset is not None and not preset.installed:
+            self.toast(f"{preset.name} ainda não foi baixado "
+                       f"({local_llm.human_size(preset.size)})", timeout=10,
+                       on_click=("Baixar", lambda: self.local.download(preset)))
+            return
+        if previous and previous != cfg.model("local") and self.local.state == "ready":
+            self.local.restart()   # troca o modelo carregado no servidor
         self._maybe_auto(300)
 
     def set_languages(self, source=None, target=None):
@@ -462,6 +492,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
     def _on_close_request(self, _win):
         self._request_id += 1  # descarta respostas pendentes
         self.speech.stop()
+        self.local.shutdown()  # para o llama-server (a menos que deva continuar)
         self.save_state()
         return False
 
@@ -474,12 +505,41 @@ class TranslatorWindow(Adw.ApplicationWindow):
             return
         cfg = self.config
         pid = cfg["provider"]
-        if not cfg.api_key(pid):
-            self.toast(f"Configure a chave de API do {core.PROVIDERS[pid].name}",
-                       button=("Configurar", "win.preferences"))
+        if not cfg.provider_ready(pid):
+            if core.PROVIDERS[pid].local:
+                self.toast("Ative a IA local nas Preferências",
+                           button=("Configurar", "win.preferences"))
+            else:
+                self.toast(f"Configure a chave de API do {core.PROVIDERS[pid].name}",
+                           button=("Configurar", "win.preferences"))
             return
         if self._busy:
             self._request_id += 1
+
+        if core.PROVIDERS[pid].local and self.local.needs_start():
+            # Primeiro inicia o llama-server (carregar o modelo leva um tempo);
+            # a tradução sai sozinha quando ele ficar pronto.
+            self._request_id += 1
+            rid = self._request_id
+            self._current_key = ""
+            self._set_busy(True)
+            self._set_output("")
+            self.status_label.set_text(self.local.message or "Iniciando a IA local…")
+
+            def ready():
+                if rid == self._request_id:
+                    self._set_busy(False)
+                    self.start_translation(quiet=quiet)
+
+            def failed(message):
+                if rid == self._request_id:
+                    self._set_busy(False)
+                    self.status_label.set_text("A IA local não iniciou")
+                    self.status_label.set_tooltip_text(message)
+                    self.local.show_error(message)
+
+            self.local.ensure_running(on_ready=ready, on_error=failed)
+            return
 
         req = core.request_from_config(text, cfg)
         model = cfg.model(pid)
@@ -501,7 +561,10 @@ class TranslatorWindow(Adw.ApplicationWindow):
         self._current_key = key
         self._set_busy(True)
         self._set_output("")
-        self.status_label.set_text(f"Traduzindo com {core.PROVIDERS[pid].name}…")
+        where = core.PROVIDERS[pid].name
+        if core.PROVIDERS[pid].local:
+            where += f" ({model})"
+        self.status_label.set_text(f"Traduzindo com {where}…")
         threading.Thread(target=self._worker, args=(rid, req, pid, model, key),
                          daemon=True).start()
 
@@ -538,6 +601,9 @@ class TranslatorWindow(Adw.ApplicationWindow):
                                     is_cancelled=lambda: rid != self._request_id)
         except core.Cancelled:
             return
+        except core.LocalServerDown as exc:
+            GLib.idle_add(self._on_local_down, rid, str(exc))
+            return
         except core.ApiError as exc:
             GLib.idle_add(self._on_error, rid, str(exc))
             return
@@ -557,6 +623,7 @@ class TranslatorWindow(Adw.ApplicationWindow):
         if rid != self._request_id:
             return GLib.SOURCE_REMOVE
         self._set_busy(False)
+        self._local_retried = False
         self._last_result = result
         self._detected = (req.text, result.detected)
         if not result.text:
@@ -597,9 +664,30 @@ class TranslatorWindow(Adw.ApplicationWindow):
             self.toast(message, timeout=8)
         return GLib.SOURCE_REMOVE
 
+    def _on_local_down(self, rid, message):
+        """O servidor local sumiu (parou, travou ou foi fechado): marca como
+        parado; no modo gerenciado, a próxima tradução o inicia de novo."""
+        self.local.mark_down()
+        if rid != self._request_id:
+            return GLib.SOURCE_REMOVE
+        if self.config.local_managed() and not self._local_retried:
+            self._local_retried = True   # uma tentativa só, para não entrar em laço
+            self._set_busy(False)
+            self.status_label.set_text("A IA local parou; reiniciando…")
+            self.start_translation()
+            return GLib.SOURCE_REMOVE
+        return self._on_error(rid, message)
+
+    def _on_local_state(self, ctrl):
+        """Mostra o progresso do início da IA local abaixo da tradução."""
+        if self._busy and ctrl.state == "starting" and ctrl.message:
+            self.status_label.set_text(ctrl.message)
+
     def cancel_translation(self):
         if not self._busy:
             return
+        if self.local.state == "starting":
+            self.local.cancel_start()
         self._request_id += 1
         self._set_busy(False)
         self.status_label.set_text("Tradução cancelada")
@@ -787,7 +875,8 @@ class TranslatorWindow(Adw.ApplicationWindow):
             issue_url=f"{core.REPO_URL}/issues",
             comments="Tradutor com inteligência artificial focado no português: "
                      "traduz de qualquer idioma para o português e do português para "
-                     "outros idiomas, usando OpenRouter ou Maritaca AI.",
+                     "outros idiomas, usando OpenRouter, Maritaca AI ou uma IA local "
+                     "(llama.cpp, Ollama).",
         )
         if hasattr(Adw, "AboutDialog"):
             Adw.AboutDialog(**kwargs).present(self)

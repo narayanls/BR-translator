@@ -12,6 +12,10 @@ desativadas). Este módulo junta três fontes:
   3. a lista ao vivo do endpoint /models de cada provedor — para mostrar
      nomes/preços no seletor e detectar modelos que deixaram de existir.
 
+A IA local (provedor "local") entra só quando está ativada e no modo
+"servidor próprio" (Ollama, LM Studio...): no modo gerenciado o app já sabe
+qual modelo o llama-server carregou (core/local_llm.py).
+
 A atualização roda automaticamente na primeira abertura do app em cada dia
 e fica em cache em ~/.cache/br-translator/models.json. O controle do dia é
 feito por fonte (recomendações e cada provedor): um provedor que foi pulado
@@ -228,6 +232,13 @@ class ModelCatalog:
         for cand in candidates:
             if cand and self.is_available(pid, cand) is not False:
                 return cand
+        if PROVIDERS[pid].local:
+            # Servidor local sem nenhum dos recomendados: usa o que ele tem,
+            # preferindo um Gemma.
+            ids = [m.id for m in self.models(pid)]
+            gemma = [m for m in ids if "gemma" in m.casefold()]
+            if gemma or ids:
+                return (gemma or ids)[0]
         return rec["default"]
 
     def replacement_for(self, pid: str, model: str) -> str:
@@ -267,6 +278,9 @@ class ModelCatalog:
         if pid == "openrouter" and (model.startswith("~") or model.startswith("openrouter/")):
             return None
         ids = {m.id.casefold() for m in self.models(pid)}
+        if PROVIDERS[pid].local:
+            # Servidor local: a lista pode ter um modelo só (llama-server).
+            return (model.casefold() in ids) if ids else None
         if len(ids) < 2:
             return None
         return model.casefold() in ids
@@ -283,6 +297,8 @@ class ModelCatalog:
         recs = self._cache.get("recommendations_day") != day
         providers = []
         for pid, prov in PROVIDERS.items():
+            if not local_list_wanted(config, pid):
+                continue
             entry = (self._cache.get("lists") or {}).get(pid) or {}
             if entry.get("day") == day:
                 continue
@@ -320,6 +336,16 @@ class ModelCatalog:
 # ---------------------------------------------------------------------------
 # Rede
 # ---------------------------------------------------------------------------
+def local_list_wanted(config, pid: str) -> bool:
+    """A lista de modelos deste provedor deve ser consultada?
+
+    Provedores na nuvem: sempre. IA local: só ativada e no modo "servidor
+    próprio" (no gerenciado, o modelo é o do preset)."""
+    if not PROVIDERS[pid].local:
+        return True
+    return bool(config.get("local_enabled")) and not config.local_managed()
+
+
 def _per_million(value) -> Optional[float]:
     try:
         v = float(value)
@@ -386,6 +412,8 @@ def fetch_models(pid: str, api_key: str, base_url: Optional[str] = None,
                  timeout: float = 30) -> List[ModelInfo]:
     provider = PROVIDERS[pid]
     url = (base_url or provider.base_url).rstrip("/") + "/models"
+    if provider.local:
+        timeout = min(timeout, 5)   # localhost: se não respondeu logo, está parado
     with _request(provider, url, api_key, None, timeout) as resp:
         body = resp.read().decode("utf-8", "replace")
     try:
@@ -412,6 +440,8 @@ def fetch_update(config, providers: Optional[List[str]] = None,
         except ApiError as exc:
             upd.errors["recommendations"] = str(exc)
     for pid in (list(PROVIDERS) if providers is None else providers):
+        if not local_list_wanted(config, pid):
+            continue
         key = config.api_key(pid)
         if PROVIDERS[pid].models_need_key and not key:
             upd.skipped.append(pid)
@@ -436,6 +466,8 @@ def check_models(config, catalog: ModelCatalog) -> List[ModelChange]:
     """
     changes: List[ModelChange] = []
     for pid in PROVIDERS:
+        if not local_list_wanted(config, pid):
+            continue
         if config.model_auto(pid):
             new = catalog.default_model(pid)
             last = config.get(f"{pid}_model_last") or ""

@@ -4,8 +4,9 @@
 BR-translator — núcleo de tradução (core/translator.py).
 
 Este módulo NÃO depende de GTK: contém idiomas, configuração, histórico,
-montagem do prompt, clientes das APIs (OpenRouter e Maritaca AI) e o modo
-de linha de comando. A interface gráfica fica em ui/.
+montagem do prompt, clientes das APIs (OpenRouter, Maritaca AI e IA local
+compatível com a OpenAI: llama.cpp, Ollama, LM Studio) e o modo de linha de
+comando. A interface gráfica fica em ui/; a IA local fica em core/local_llm.py.
 
 Licença: GPL-3.0-or-later
 """
@@ -145,6 +146,8 @@ class Provider:
     keys_url: str
     extra_headers: dict = field(default_factory=dict)
     models_need_key: bool = True
+    needs_key: bool = True        # False: servidor local, chave opcional
+    local: bool = False           # roda no computador do usuário (core/local_llm.py)
 
 
 PROVIDERS: dict[str, Provider] = {
@@ -170,8 +173,25 @@ PROVIDERS: dict[str, Provider] = {
         suggested_models=("S5", "S5-nano", "sabia-4", "sabiazinho-4", "sabia-4-thinking"),
         keys_url="https://chat.maritaca.ai",
     ),
+    # IA no próprio computador: llama-server gerenciado pelo app (padrão) ou um
+    # servidor do usuário (Ollama, LM Studio...). O endereço real vem de
+    # Config.base_url("local"). A chave é opcional (llama-server --api-key).
+    "local": Provider(
+        id="local",
+        name="IA local",
+        base_url="http://127.0.0.1:18080/v1",
+        key_env="BR_TRANSLATOR_LOCAL_API_KEY",
+        default_model="gemma-4-26b-a4b",
+        suggested_models=("gemma-4-26b-a4b", "gemma4:26b", "gemma-4-e4b", "gemma4:e4b",
+                          "gemma-4-e2b", "gemma4:e2b"),
+        keys_url="https://github.com/ggml-org/llama.cpp",
+        models_need_key=False,
+        needs_key=False,
+        local=True,
+    ),
 }
 PROVIDER_IDS = list(PROVIDERS)
+REMOTE_PROVIDER_IDS = [pid for pid, p in PROVIDERS.items() if not p.local]
 
 TONES: list[tuple[str, str, str]] = [
     # (id, nome exibido, instrução para o modelo)
@@ -208,6 +228,23 @@ DEFAULTS: dict = {
     "maritaca_model_last": "",
     "maritaca_model_warned": "",
     "maritaca_base_url": PROVIDERS["maritaca"].base_url,
+    # IA local (core/local_llm.py). Desligada por padrão: só aparece no seletor
+    # de modelos depois de ativada nas Preferências.
+    "local_enabled": False,
+    "local_backend": "managed",       # "managed" (app inicia o llama-server) | "server"
+    "local_model_auto": True,
+    "local_model": "",
+    "local_model_last": "",
+    "local_model_warned": "",
+    "local_base_url": "http://127.0.0.1:11434/v1",   # modo "server" (padrão: Ollama)
+    "local_port": 18080,              # porta do llama-server gerenciado
+    "local_preset": "auto",           # modelo sugerido (local_llm.PRESETS) ou "auto"
+    "local_model_file": "",           # .gguf próprio (substitui o preset)
+    "local_server_path": "",          # llama-server; vazio = procurar sozinho
+    "local_ctx": 0,                   # contexto em tokens; 0 = automático
+    "local_extra_args": "",           # argumentos extras do llama-server
+    "local_keep_running": False,      # deixar o servidor rodando ao fechar o app
+    "local_timeout": 300,             # a IA local pode demorar mais que a nuvem
     "source_lang": AUTO,
     "target_lang": "pt-BR",
     "pt_variant": "pt-BR",        # português usado quando o texto não está em português
@@ -312,6 +349,10 @@ class Config(dict):
         self.update({k: v for k, v in data.items() if k in DEFAULTS})
         if self.get("provider") not in PROVIDERS:
             self["provider"] = DEFAULTS["provider"]
+        if self.get("provider") == "local" and not self.get("local_enabled"):
+            self["provider"] = DEFAULTS["provider"]
+        if self.get("local_backend") not in ("managed", "server"):
+            self["local_backend"] = "managed"
         if self.get("tone") not in TONE_IDS:
             self["tone"] = "neutral"
         if migrated:
@@ -338,6 +379,19 @@ class Config(dict):
         return (self.stored_api_key(provider)
                 or os.environ.get(PROVIDERS[provider].key_env, "").strip())
 
+    def provider_ready(self, provider: str) -> bool:
+        """Dá para pedir uma tradução? (chave configurada, ou provedor sem chave)."""
+        if provider == "local" and not self.get("local_enabled"):
+            return False
+        return not PROVIDERS[provider].needs_key or bool(self.api_key(provider))
+
+    def enabled_providers(self) -> list[str]:
+        """Provedores que aparecem no seletor (a IA local só depois de ativada)."""
+        return [pid for pid in PROVIDERS if pid != "local" or self.get("local_enabled")]
+
+    def local_managed(self) -> bool:
+        return self.get("local_backend", "managed") == "managed"
+
     # -- modelos -------------------------------------------------------------
     @property
     def catalog(self):
@@ -352,6 +406,10 @@ class Config(dict):
 
     def model(self, provider: str) -> str:
         """Modelo efetivo: o recomendado (modo automático) ou o escolhido."""
+        if provider == "local" and self.local_managed():
+            # O servidor gerenciado carrega um modelo só, com o apelido do preset.
+            from .local_llm import current_alias
+            return current_alias(self)
         custom = (self.get(f"{provider}_model") or "").strip()
         if self.model_auto(provider) or not custom:
             return self.catalog.default_model(provider)
@@ -363,7 +421,15 @@ class Config(dict):
         self[f"{provider}_model_warned"] = ""
 
     def base_url(self, provider: str) -> str:
+        if provider == "local" and self.local_managed():
+            return f"http://127.0.0.1:{int(self.get('local_port') or 18080)}/v1"
         return (self.get(f"{provider}_base_url") or "").strip().rstrip("/") or PROVIDERS[provider].base_url
+
+    def timeout(self, provider: str) -> float:
+        base = float(self.get("timeout", 90))
+        if PROVIDERS[provider].local:
+            return max(base, float(self.get("local_timeout", 300)))
+        return base
 
 
 class History:
@@ -622,6 +688,10 @@ class Cancelled(Exception):
     pass
 
 
+class LocalServerDown(ApiError):
+    """O servidor da IA local não respondeu (parado, ou endereço errado)."""
+
+
 def _error_message(provider: Provider, status: int, body: str, model: str) -> str:
     detail = ""
     try:
@@ -656,6 +726,11 @@ def _error_message(provider: Provider, status: int, body: str, model: str) -> st
     return f"{base}: {detail}" if detail else base
 
 
+# Servidores locais (127.0.0.1) nunca passam por proxy, mesmo com http_proxy
+# definido no ambiente sem no_proxy para o localhost.
+NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _request(provider: Provider, url: str, api_key: str, payload: Optional[dict],
              timeout: float, stream: bool = False):
     headers = {
@@ -672,6 +747,8 @@ def _request(provider: Provider, url: str, api_key: str, payload: Optional[dict]
     req = urllib.request.Request(url, data=data, headers=headers,
                                  method="POST" if data is not None else "GET")
     try:
+        if provider.local:
+            return NO_PROXY_OPENER.open(req, timeout=timeout)
         return urllib.request.urlopen(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
         try:
@@ -684,6 +761,11 @@ def _request(provider: Provider, url: str, api_key: str, payload: Optional[dict]
         reason = exc.reason
         if isinstance(reason, (socket.timeout, TimeoutError)):
             raise ApiError(f"Tempo esgotado ao conectar ao {provider.name}") from None
+        if provider.local:
+            where = re.sub(r"/(chat/completions|models)$", "", url)
+            raise LocalServerDown(
+                f"A IA local não está respondendo em {where}: inicie o "
+                "servidor (Preferências → IA local) ou confira o endereço.") from None
         raise ApiError(f"Sem conexão com o {provider.name}: {reason}") from None
     except (socket.timeout, TimeoutError):
         raise ApiError(f"Tempo esgotado ao conectar ao {provider.name}") from None
@@ -711,10 +793,12 @@ def chat_completion(provider_id: str, api_key: str, model: str, messages: list[d
                     temperature: float = 0.2, timeout: float = 90, stream: bool = True,
                     base_url: Optional[str] = None,
                     on_delta: Optional[Callable[[str], None]] = None,
-                    is_cancelled: Optional[Callable[[], bool]] = None) -> str:
-    """Envia a conversa e devolve o texto completo; chama on_delta a cada pedaço."""
+                    is_cancelled: Optional[Callable[[], bool]] = None,
+                    extra: Optional[dict] = None) -> str:
+    """Envia a conversa e devolve o texto completo; chama on_delta a cada pedaço.
+    extra: campos adicionais do pedido (ex.: os da IA local)."""
     provider = PROVIDERS[provider_id]
-    if not api_key:
+    if provider.needs_key and not api_key:
         raise ApiError(f"Configure a chave de API do {provider.name} nas Preferências "
                        f"ou na variável {provider.key_env}.")
     url = (base_url or provider.base_url).rstrip("/") + "/chat/completions"
@@ -727,6 +811,8 @@ def chat_completion(provider_id: str, api_key: str, model: str, messages: list[d
     if provider_id == "openrouter":
         # Tradução não precisa de raciocínio longo: menos latência e custo.
         payload["reasoning"] = {"effort": "low", "exclude": True}
+    if extra:
+        payload.update(extra)
 
     cancelled = is_cancelled or (lambda: False)
     parts: list[str] = []
@@ -820,14 +906,18 @@ def translate(req: TranslationRequest, config: Config,
             on_text(out, parser)
 
     temperature = effective_temperature(config, provider_id, model)
+    extra = None
+    if PROVIDERS[provider_id].local:
+        from .local_llm import request_extras
+        extra = request_extras(config)
 
     chat_completion(
         provider_id, config.api_key(provider_id), model, build_messages(req),
         temperature=temperature,
-        timeout=float(config.get("timeout", 90)),
+        timeout=config.timeout(provider_id),
         stream=config.get("stream", True) if stream is None else stream,
         base_url=config.base_url(provider_id),
-        on_delta=on_delta, is_cancelled=is_cancelled,
+        on_delta=on_delta, is_cancelled=is_cancelled, extra=extra,
     )
     tail = parser.flush()
     if tail and on_text:
@@ -902,7 +992,11 @@ def _cli_update_models(config: "Config") -> int:
         print("  recomendações (GitHub): atualizadas")
     elif upd.recommendations_missing:
         print("  recomendações: models.json ainda não publicado no GitHub; usando a lista embutida")
-    for pid, prov in PROVIDERS.items():
+    for pid in config.enabled_providers():
+        prov = PROVIDERS[pid]
+        if pid == "local" and config.local_managed():
+            print(f"  {prov.name}: servidor gerenciado pelo app; modelo: {config.model(pid)}")
+            continue
         if pid in upd.lists:
             status = f"{len(upd.lists[pid])} modelos"
         elif pid in upd.skipped:
@@ -921,6 +1015,61 @@ def _cli_update_models(config: "Config") -> int:
             print(f"  {name}: o modelo {ch.old} não está mais disponível; "
                   f"sugestão: {ch.new} (use -m ou ajuste nas Preferências)")
     return 0 if upd.any_success else 1
+
+
+def _cli_local(config: "Config", args) -> int:
+    from . import local_llm
+    if args.ia_local_modelos:
+        best = local_llm.auto_choice(refresh=True)
+        for model in local_llm.PRESETS:
+            mark = "*" if model.id == best else (" " if not model.installed else "+")
+            state = "baixado" if model.installed else local_llm.human_size(model.size)
+            print(f"{mark} {model.id:22} {model.label}  [{state}]")
+            print(f"  {'':22} {model.summary}")
+        print("\n* recomendado para este computador   + baixado", file=sys.stderr)
+        return 0
+    if args.ia_local_parar:
+        stopped = local_llm.stop_detached()
+        print("Servidor da IA local parado." if stopped
+              else "Nenhum servidor da IA local iniciado pelo app está rodando.")
+        return 0
+    if args.ia_local_baixar:
+        hw = local_llm.detect_hardware()
+        model = (local_llm.PRESETS_BY_ID[local_llm.auto_choice(hw, refresh=True)]
+                 if args.ia_local_baixar == "auto" else local_llm.preset(args.ia_local_baixar))
+        if model is None:
+            print(f"Modelo desconhecido: {args.ia_local_baixar}. Opções: "
+                  + ", ".join(m.id for m in local_llm.PRESETS), file=sys.stderr)
+            return 2
+        print(f"Baixando {model.name} ({local_llm.human_size(model.size)}; recomendado: "
+              f"{model.requirements}) para {local_llm.MODELS_DIR}…", file=sys.stderr)
+        last = [0.0]
+
+        def progress(done, total):
+            now = time.monotonic()
+            if now - last[0] >= 1 or done >= total:
+                last[0] = now
+                pct = 100 * done / total if total else 0
+                print(f"\r  {local_llm.human_size(done)} de {local_llm.human_size(total)} "
+                      f"({pct:.0f}%)", end="", file=sys.stderr, flush=True)
+
+        try:
+            path = local_llm.download_model(model, progress=progress)
+        except KeyboardInterrupt:
+            print("\nInterrompido: rode de novo para continuar de onde parou.", file=sys.stderr)
+            return 130
+        except ApiError as exc:
+            print(f"\nErro: {exc}", file=sys.stderr)
+            return 1
+        print(f"\nPronto: {path}", file=sys.stderr)
+        if not config.get("local_enabled"):
+            config["local_enabled"] = True
+            config.save()
+            print("IA local ativada. Use: br-translator --cli -p local \"texto\"",
+                  file=sys.stderr)
+        return 0
+    print(local_llm.diagnose(config))
+    return 0
 
 
 def cli_main(argv: Optional[list[str]] = None) -> int:
@@ -945,6 +1094,17 @@ def cli_main(argv: Optional[list[str]] = None) -> int:
                         help="lista os modelos do provedor (com nome, contexto e preço)")
     parser.add_argument("--atualizar-modelos", action="store_true",
                         help="atualiza a lista de modelos recomendados e dos provedores")
+    local = parser.add_argument_group("IA local (llama.cpp / Ollama)")
+    local.add_argument("--ia-local", action="store_true",
+                       help="verifica se este computador roda a IA local e mostra o comando")
+    local.add_argument("--ia-local-baixar", nargs="?", const="auto", metavar="MODELO",
+                       help="baixa um modelo local (padrão: o recomendado para este "
+                            "computador; opções: gemma-4-26b-a4b, gemma-4-26b-a4b-iq4xs, "
+                            "gemma-4-e4b, gemma-4-e2b — veja --ia-local-modelos)")
+    local.add_argument("--ia-local-modelos", action="store_true",
+                       help="lista os modelos locais com a VRAM e a RAM recomendadas")
+    local.add_argument("--ia-local-parar", action="store_true",
+                       help="para o llama-server deixado rodando pelo app")
     args = parser.parse_args(argv)
 
     config = Config()
@@ -955,6 +1115,9 @@ def cli_main(argv: Optional[list[str]] = None) -> int:
         for code, name, _ in LANGUAGES:
             print(f"{code:8} {name}")
         return 0
+
+    if args.ia_local or args.ia_local_baixar or args.ia_local_parar or args.ia_local_modelos:
+        return _cli_local(config, args)
 
     provider_id = args.provider or config["provider"]
     if args.atualizar_modelos:
@@ -998,9 +1161,13 @@ def cli_main(argv: Optional[list[str]] = None) -> int:
 
     use_stream = not args.sem_stream and config.get("stream", True)
     try:
+        if PROVIDERS[provider_id].local:
+            from . import local_llm
+            local_llm.ensure_server(
+                config, on_status=lambda msg: print(msg, file=sys.stderr, flush=True))
         result = translate(req, config, provider_id, args.model,
                            on_text=on_text if use_stream else None, stream=use_stream)
-    except ApiError as exc:
+    except (ApiError, Cancelled) as exc:
         if streamed:
             print(file=sys.stderr)
         print(f"Erro: {exc}", file=sys.stderr)

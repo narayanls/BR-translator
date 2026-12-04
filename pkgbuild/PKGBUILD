@@ -18,6 +18,7 @@ optdepends=(
     'piper-tts: leitura em voz alta local; instale UM destes do AUR: piper-tts, piper-tts-bin ou piper-tts-git'
     'libpulse: tocar a leitura em voz alta com o paplay (PipeWire ou PulseAudio)'
     'alsa-utils: alternativa para tocar a leitura em voz alta (aplay)'
+    'llama.cpp-vulkan: IA local (Gemma 4); ou llama.cpp-cuda / llama.cpp-hip, do AUR'
 )
 #conflicts=('')
 #provides=('')

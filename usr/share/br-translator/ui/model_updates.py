@@ -114,13 +114,17 @@ class ModelUpdateManager:
                 print(f"[{core.APP_NAME}] {exc}")
         return GLib.SOURCE_REMOVE
 
-    @staticmethod
-    def _summary(upd) -> str:
+    def _summary(self, upd) -> str:
         if not upd.any_success and not upd.skipped:
             return "Não foi possível atualizar a lista de modelos (sem conexão?)"
         parts = []
-        for pid, prov in core.PROVIDERS.items():
-            if pid in upd.lists:
+        for pid in self.cfg.enabled_providers():
+            prov = core.PROVIDERS[pid]
+            if not models.local_list_wanted(self.cfg, pid):
+                continue   # IA local gerenciada: não há lista a baixar
+            if prov.local and pid in upd.errors:
+                parts.append(f"{prov.name}: servidor parado")
+            elif pid in upd.lists:
                 parts.append(f"{prov.name}: {len(upd.lists[pid])} modelos")
             elif pid in upd.skipped:
                 parts.append(f"{prov.name}: sem chave")

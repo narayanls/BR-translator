@@ -10,6 +10,10 @@ conhecidos (catálogo atualizado diariamente, veja core/models.py).
 Escolher o modelo "recomendado" de um provedor liga o modo automático: o app
 passa a seguir a recomendação quando ela mudar. Qualquer outro modelo fica
 fixo até o usuário trocar.
+
+A IA local só aparece depois de ativada nas Preferências. No modo gerenciado
+(llama.cpp iniciado pelo app) a lista mostra os modelos sugeridos, baixados ou
+não; no modo "servidor próprio", os modelos que o servidor informa.
 """
 
 import gi
@@ -25,6 +29,19 @@ from .model_updates import format_refreshed  # noqa: E402
 
 MAX_RESULTS_PER_PROVIDER = 150
 MAX_RECENT = 8
+
+
+class _LocalInfo:
+    """Descrição de um modelo local sugerido (no lugar de models.ModelInfo)."""
+
+    def __init__(self, model):
+        self.id, self.name, self.model = model.id, model.name, model
+
+    def describe(self) -> str:
+        from core import local_llm
+        state = ("baixado" if self.model.installed
+                 else f"download de {local_llm.human_size(self.model.size)}")
+        return f"{self.model.requirements} · {state}"
 
 
 class ModelSelector(Gtk.MenuButton):
@@ -89,6 +106,8 @@ class ModelSelector(Gtk.MenuButton):
         self.model_label.set_text(model)
         self.provider_label.set_text(core.PROVIDERS[pid].name)
         auto = " (recomendado, atualiza sozinho)" if self.cfg.model_auto(pid) else ""
+        if core.PROVIDERS[pid].local and hasattr(self.win, "local"):
+            auto = f" · servidor {self.win.local.short_state()}"
         self.set_tooltip_text(f"{core.PROVIDERS[pid].name} · {model}{auto}\n"
                               "Clique para escolher outro modelo (Ctrl+M)")
 
@@ -105,8 +124,14 @@ class ModelSelector(Gtk.MenuButton):
                   if isinstance(x, str) and ":" in x]
         out = []
         current_pid = self.cfg["provider"]
-        order = [current_pid] + [p for p in core.PROVIDERS if p != current_pid]
+        enabled = self.cfg.enabled_providers()
+        order = [current_pid] + [p for p in enabled if p != current_pid]
         for pid in order:  # provedor em uso primeiro
+            if pid not in enabled:
+                continue
+            if pid == "local" and self.cfg.local_managed():
+                out.extend(self._local_entries(query))
+                continue
             infos = self.catalog.models(pid)
             by_id = {i.id.casefold(): i for i in infos}
             default = self.catalog.default_model(pid)
@@ -144,6 +169,23 @@ class ModelSelector(Gtk.MenuButton):
                             break
         return out
 
+    def _local_entries(self, query):
+        """Modelos sugeridos da IA local gerenciada (e o .gguf próprio, se houver)."""
+        from core import local_llm
+        current = self.cfg.model("local")
+        entries = []
+        if self.cfg.get("local_model_file"):
+            entries.append(("local", current, None, False))
+        best = local_llm.auto_choice()   # o "recomendado" é o indicado para este PC
+        for model in local_llm.PRESETS:
+            entries.append(("local", model.id, _LocalInfo(model), model.id == best))
+        query = query.strip().casefold()
+        if query:
+            entries = [e for e in entries
+                       if all(part in f"{e[1]} {e[2].name if e[2] else ''}".casefold()
+                              for part in query.split())]
+        return entries
+
     def rebuild(self):
         # Remove só as linhas (os cabeçalhos de seção saem junto com elas).
         row = self.listbox.get_row_at_index(0)
@@ -163,7 +205,8 @@ class ModelSelector(Gtk.MenuButton):
                                  f"“{query.strip()}” como ID no provedor atual.")
         else:
             totals = [f"{core.PROVIDERS[p].name}: {len(self.catalog.models(p)) or '—'}"
-                      for p in core.PROVIDERS]
+                      for p in self.cfg.enabled_providers()
+                      if not (p == "local" and self.cfg.local_managed())]
             self.status.set_text(" · ".join(totals) + " modelos · atualizada "
                                  + format_refreshed(self.catalog.fetched_at()))
 
@@ -173,9 +216,14 @@ class ModelSelector(Gtk.MenuButton):
         hbox = Gtk.Box(spacing=8, margin_top=3, margin_bottom=3)
         vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, hexpand=True)
         title_box = Gtk.Box(spacing=6)
-        title = Gtk.Label(label=mid, xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        # Modelos locais sugeridos: o nome legível (o ID fica na dica).
+        local_name = info.name if isinstance(info, _LocalInfo) else ""
+        title = Gtk.Label(label=local_name or mid, xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        if local_name:
+            title.set_tooltip_text(f"{mid}\n{info.model.summary}")
         title_box.append(title)
-        if recommended and mid.casefold() == self.catalog.default_model(pid).casefold():
+        if recommended and (isinstance(info, _LocalInfo)
+                            or mid.casefold() == self.catalog.default_model(pid).casefold()):
             tag = Gtk.Label(label="recomendado")
             tag.add_css_class("br-tag")
             title_box.append(tag)
@@ -198,7 +246,9 @@ class ModelSelector(Gtk.MenuButton):
             return
         prov = core.PROVIDERS[row.pid]
         text = prov.name
-        if prov.models_need_key and not self.cfg.api_key(row.pid):
+        if prov.local:
+            text += f" — {self.win.local.short_state()}"
+        elif prov.models_need_key and not self.cfg.api_key(row.pid):
             text += " — sem chave de API"
         label = Gtk.Label(label=text, xalign=0, margin_start=6,
                           margin_top=6 if before is None else 12, margin_bottom=2)

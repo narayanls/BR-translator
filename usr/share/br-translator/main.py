@@ -11,6 +11,7 @@ Uso:
     br-translator                      abre a janela
     br-translator --text "Hello"       abre a janela já traduzindo o texto
     br-translator --cli -t en "Olá"    traduz no terminal (não precisa de GTK)
+    br-translator --cli --ia-local     verifica se o computador roda a IA local
 
 Licença: GPL-3.0-or-later
 """
@@ -25,9 +26,9 @@ sys.path.insert(0, APP_DIR)
 # Arquivos que precisam estar ao lado do main.py.
 _REQUIRED = [
     "core/__init__.py", "core/translator.py", "core/models.py",
-    "core/secret_store.py", "core/updater.py",
+    "core/secret_store.py", "core/updater.py", "core/local_llm.py",
     "ui/__init__.py", "ui/window.py", "ui/preferences.py", "ui/updates.py",
-    "ui/model_updates.py", "ui/model_selector.py", "ui/utils.py",
+    "ui/model_updates.py", "ui/model_selector.py", "ui/utils.py", "ui/local_ai.py",
 ]
 _missing = [f for f in _REQUIRED if not os.path.isfile(os.path.join(APP_DIR, f))]
 if _missing:

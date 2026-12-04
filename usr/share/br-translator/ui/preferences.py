@@ -12,6 +12,10 @@ texto e o modelo usados.
 
 O grupo "Leitura em voz alta" configura o Piper (texto para fala local): onde
 está o programa, a velocidade, a voz de cada idioma e o download de vozes.
+
+O grupo "IA local" (ui/local_ai.py) liga a tradução no próprio computador
+(llama.cpp gerenciado ou Ollama/LM Studio), baixa modelos e mostra se o
+hardware dá conta.
 """
 
 import os
@@ -26,6 +30,7 @@ from gi.repository import Adw, GLib, Gtk  # noqa: E402
 import core  # noqa: E402
 from core import secret_store, tts, updater  # noqa: E402
 
+from .local_ai import LocalPreferencesGroup  # noqa: E402
 from .model_updates import format_refreshed  # noqa: E402
 from .speech import show_install_help  # noqa: E402
 from .utils import (  # noqa: E402
@@ -75,8 +80,10 @@ class PreferencesDialog(_Base):
         page.add(self._translation_group())
         page.add(self._appearance_group())
         page.add(self._speech_group())
-        for pid in core.PROVIDER_IDS:
+        for pid in core.REMOTE_PROVIDER_IDS:
             page.add(self._provider_group(pid))
+        self._local = LocalPreferencesGroup(self)
+        page.add(self._local.group)
         page.add(self._history_group())
         page.add(self._updates_group())
 
@@ -93,6 +100,7 @@ class PreferencesDialog(_Base):
         if _HAS_DIALOG:
             self.set_child(view)
             self.connect("close-attempt", lambda *_: self._confirm_discard())
+            self.connect("closed", lambda *_: self._local.dispose())
         else:
             self.set_content(view)
             self.connect("close-request", self._on_window_close_request)
@@ -143,6 +151,7 @@ class PreferencesDialog(_Base):
             self.win.toast(f"Não foi possível salvar a chave de API ({', '.join(failed)}) "
                            f"em {path}", timeout=8)
             return
+        local_keys = [k for k in self._draft if k.startswith("local_")]
         self.cfg.update(self._draft)
         self.cfg.save()
         tts.invalidate_voices()  # a pasta de vozes pode ter mudado
@@ -150,6 +159,7 @@ class PreferencesDialog(_Base):
         self._pending_keys.clear()
         self._update_dirty()
         self.win.sync_from_config()
+        self.win.local.on_settings_changed(local_keys)  # reinicia/para o servidor local
 
         # Chave nova: baixa já a lista de modelos daquele provedor.
         refresh = [pid for pid in changed_keys if self.cfg.api_key(pid)]
@@ -161,6 +171,7 @@ class PreferencesDialog(_Base):
 
     def _force_close(self):
         self._closing = True
+        self._local.dispose()
         # Desfaz a pré-visualização se a mudança foi descartada (após salvar,
         # a configuração já tem o valor novo e nada muda).
         apply_window_opacity(self.cfg.get("window_opacity", OPACITY_MAX))

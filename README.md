@@ -17,6 +17,7 @@ https://github.com/user-attachments/assets/5d89d9a8-0981-41e6-a425-0b71ab10a9a8
 - **Português do Brasil ou de Portugal**, e adaptação entre as duas variantes (pt-PT → pt-BR e vice-versa).
 - Detecção do idioma de origem, mostrada abaixo da tradução.
 - **Dois provedores**: OpenRouter (centenas de modelos: Gemini, Claude, GPT, Llama, DeepSeek…) e Maritaca AI (S5, Sabiá 4, Sabiazinho 4…).
+- **IA local (opcional)**: traduz sem internet com o **Gemma 4 26B A4B** pelo llama.cpp, mesmo em GPUs de 4 a 8 GB (veja [IA local](#ia-local)); também há o Gemma 4 E4B e o E2B para máquinas mais modestas, ou um servidor próprio (Ollama, LM Studio).
 - **Modelos sempre atualizados**: a lista de modelos é atualizada sozinha na primeira abertura do dia; o modelo recomendado acompanha as novidades e o app avisa quando um modelo escolhido deixa de existir.
 - **Um seletor de modelo só** para os dois provedores, no cabeçalho, com busca, nome, tamanho de contexto e preço: o modelo escolhido define o provedor.
 - **Tom e temperatura na tela principal**, logo abaixo dos textos, para ajustar conforme o modelo e o que está sendo traduzido.
@@ -130,7 +131,7 @@ Modelos recomendados (padrão):
 | Maritaca AI | `S5` | Modelo mais recente, mais capaz e mais barato da Maritaca. Outros: `S5-nano`, `sabia-4`, `sabiazinho-4`, `sabia-4-thinking` |
 | OpenRouter | `~google/gemini-flash-latest` | Apelido que sempre aponta para o Gemini Flash mais recente; qualquer modelo do OpenRouter pode ser usado |
 
-> **Privacidade:** o texto que você traduz é enviado ao provedor escolhido (OpenRouter e o modelo que ele usar, ou Maritaca AI). Não traduza dados sigilosos se isso não for permitido pelas políticas desses serviços. As chaves ficam em texto puro no `secrets.json`, legível só pelo seu usuário.
+> **Privacidade:** o texto que você traduz é enviado ao provedor escolhido (OpenRouter e o modelo que ele usar, ou Maritaca AI). Com a **IA local**, nada sai do computador. Não traduza dados sigilosos se isso não for permitido pelas políticas desses serviços. As chaves ficam em texto puro no `secrets.json`, legível só pelo seu usuário.
 
 ## Modelos
 
@@ -143,6 +144,51 @@ A lista da Maritaca só é consultada quando há chave de API; a do OpenRouter �
 
 **Temperatura fixa:** alguns modelos só aceitam uma temperatura. O **S5** e o **S5-nano** da Maritaca só aceitam `1`: ao escolher um deles, o controle de temperatura mostra 1,0 e fica travado ("Temperatura fixa"). Ao trocar para outro modelo, volta o valor que você tinha escolhido. A regra também vale no modo terminal.
 
+
+## IA local
+
+Com a IA local o texto **não sai do computador** e não há custo por tradução. Ative em **Preferências → IA local**; ela aparece no seletor de modelos como "IA local".
+
+**Como cabe numa GPU de 4 a 8 GB:** o Gemma 4 26B A4B é um modelo *Mixture-of-Experts*: tem ~25 bilhões de parâmetros, mas usa só ~4 bilhões por token. O arquivo Q4_K_M tem 17 GB, mas os pesos dos especialistas (~86% dele) podem ficar na RAM, processados pela CPU, enquanto a atenção e o cache ficam na GPU. O app calcula sozinho quantas camadas de especialistas mandar para a RAM (`--n-cpu-moe` do llama.cpp) conforme a VRAM livre.
+
+Modelos disponíveis (o app mostra a memória recomendada ao lado de cada um):
+
+| Modelo | Download | VRAM | RAM | Para quem |
+|---|---|---|---|---|
+| Gemma 4 26B A4B (Q4_K_M) | 17,0 GB | 4–8 GB | 24–32 GB | Melhor qualidade; especialistas na RAM, resto na GPU |
+| Gemma 4 26B A4B (IQ4_XS) | 14,2 GB | 4–8 GB | 16–24 GB | Quase a mesma qualidade, ~3 GB a menos de RAM |
+| Gemma 4 E4B (Q4_K_M) | 5,4 GB | 6–8 GB | 8 GB | Leve e rápido (inteiro numa GPU de 8 GB); qualidade menor |
+| Gemma 4 E2B (Q4_K_M) | 3,2 GB | 4–6 GB | 8 GB | O mais leve: GPUs de 4 GB ou PCs modestos; textos simples |
+
+No modo **Automático** o app escolhe o melhor que roda bem na sua máquina:
+
+| GPU | RAM | Escolha automática | Velocidade esperada |
+|---|---|---|---|
+| 8 GB | 32 GB | 26B A4B Q4_K_M (~21 de 30 camadas de especialistas na RAM) | ~15–25 tokens/s |
+| 8 GB | 16 GB | 26B A4B IQ4_XS | ~15–25 tokens/s |
+| 4 GB | 32 GB | 26B A4B Q4_K_M (quase todos os especialistas na RAM) | ~10–16 tokens/s |
+| 6 GB | 8–16 GB | E2B (inteiro na GPU) | rápido |
+| 4 GB | 8–16 GB | E2B (quase todo na GPU) | razoável |
+
+Os números são estimativas: dependem da velocidade da RAM (DDR4/DDR5) e da CPU. Use **Verificar este computador** (ou `br-translator --cli --ia-local`) para ver o plano calculado para a sua máquina e o comando exato do llama-server.
+
+**Requisitos:**
+
+1. **llama.cpp recente** (com suporte ao Gemma 4). Arch: `llama.cpp-cuda`, `llama.cpp-hip` ou `llama.cpp-vulkan` (AUR). Demais: baixe o `…-bin-ubuntu-vulkan-x64.zip` das [releases do llama.cpp](https://github.com/ggml-org/llama.cpp/releases) e coloque o `llama-server` em `~/.local/bin`.
+2. **O modelo**: botão **Baixar** nas Preferências (17 GB, vai para `~/.local/share/br-translator/models`; o download continua de onde parou) ou `br-translator --cli --ia-local-baixar`.
+
+O app inicia o `llama-server` na primeira tradução (só em `127.0.0.1`, nunca exposto na rede) e o para ao fechar, a menos que **Manter o servidor rodando** esteja ligado. Carregar 17 GB leva de alguns segundos (SSD) a alguns minutos (HD). O registro fica em `~/.cache/br-translator/llama-server.log`.
+
+**Servidor próprio:** escolha "Servidor próprio" e informe o endereço: Ollama `http://127.0.0.1:11434/v1` (`ollama pull gemma4:26b`), LM Studio `http://127.0.0.1:1234/v1`. O Ollama divide o modelo por camadas entre GPU e RAM, o que costuma ser mais lento que o `--n-cpu-moe` do modo gerenciado em GPUs pequenas.
+
+```bash
+br-translator --cli --ia-local                  # verifica o computador e mostra o plano
+br-translator --cli --ia-local-baixar           # baixa o modelo recomendado
+br-translator --cli --ia-local-modelos          # modelos com VRAM e RAM recomendadas
+br-translator --cli --ia-local-baixar gemma-4-e2b
+br-translator --cli -p local "Good morning"     # traduz com a IA local
+br-translator --cli --ia-local-parar            # para um servidor deixado rodando
+```
 
 ## Atualizações
 
@@ -209,7 +255,7 @@ br-translator --cli --listar-modelos -p maritaca     # com nome, contexto e pre�
 br-translator --cli --atualizar-modelos             # atualiza recomendações e listas
 ```
 
-Opções do modo terminal: `-f/--de`, `-t/--para`, `-p/--provedor`, `-m/--modelo`, `--tom`, `--sem-stream`, `-v/--verbose`, `--listar-idiomas`, `--listar-modelos` e `--atualizar-modelos`.
+Opções do modo terminal: `-f/--de`, `-t/--para`, `-p/--provedor` (`openrouter`, `maritaca` ou `local`), `-m/--modelo`, `--tom`, `--sem-stream`, `-v/--verbose`, `--listar-idiomas`, `--listar-modelos`, `--atualizar-modelos`, `--ia-local`, `--ia-local-modelos`, `--ia-local-baixar` e `--ia-local-parar`.
 
 ## Leitura em voz alta
 
@@ -270,6 +316,9 @@ O prompt pede ao modelo que traduza apenas o texto entre `<text>` e `</text>`, s
 - **"Limite de requisições do GitHub atingido"**: a API pública permite 60 consultas por hora por IP; espere o horário indicado ou defina a variável `GITHUB_TOKEN`.
 - **"Piper não encontrado"**: instale um dos pacotes do AUR (`piper-tts`, `piper-tts-bin` ou `piper-tts-git`) ou informe o caminho do programa em Preferências → Leitura em voz alta.
 - **Ouvir não funciona**: rode `br-translator` pelo terminal e veja as linhas `tts:`, ou use **Detalhes → Copiar** no aviso de erro.
+- **IA local: "llama-server não encontrado"**: instale o llama.cpp (veja [IA local](#ia-local)) ou informe o caminho em Preferências → IA local → Avançado.
+- **IA local: "Faltou memória de vídeo"**: feche programas que usam a GPU, reduza o contexto ou aumente `--n-cpu-moe` nos argumentos extras (ex.: `--n-cpu-moe 26`).
+- **IA local: "llama.cpp antigo demais para o Gemma 4"**: atualize o llama.cpp.
 - **Erro ao carregar GTK**: instale os pacotes da seção [Requisitos](#requisitos). O modo `--cli` funciona mesmo sem GTK.
 
 ## Licença
