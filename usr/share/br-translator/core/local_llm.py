@@ -51,7 +51,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -440,6 +440,7 @@ class LaunchPlan:
     slow: bool = False         # modelo denso só em parte (ou nada) na GPU
     gpu_fraction: float = 0.0  # fração das camadas na GPU (densos)
     cpu_only: bool = False     # GPU desligada (--device none)
+    device: str = ""           # dispositivo do llama.cpp (ex.: "Vulkan0"); vazio = todos
 
     @property
     def verdict_label(self) -> str:
@@ -455,6 +456,8 @@ class LaunchPlan:
             # Sem isto, mesmo com -ngl 0 o llama.cpp manda partes do cálculo
             # para a GPU (e um backend de GPU quebrado derruba o servidor).
             cmd += ["--device", "none"]
+        elif self.device and binary.has("--device"):
+            cmd += ["--device", self.device]
         if binary.has("--jinja"):
             cmd.append("--jinja")
         if binary.has("--chat-template-kwargs"):
@@ -595,6 +598,7 @@ class ServerBinary:
     path: str
     version: str = ""
     help_text: str = ""
+    signature: str = ""        # caminho + data + tamanho: muda quando o llama.cpp é trocado
 
     def has(self, flag: str) -> bool:
         return not self.help_text or flag in self.help_text
@@ -602,6 +606,126 @@ class ServerBinary:
     @property
     def display(self) -> str:
         return f"{self.path}" + (f" ({self.version})" if self.version else "")
+
+    @property
+    def owner(self) -> str:
+        return package_owner(self.path)
+
+    def devices(self) -> List["Device"]:
+        """Dispositivos que este llama.cpp enxerga (--list-devices). Com cache."""
+        key = self.signature or self.path
+        if key not in _devices_cache:
+            out = _run([self.path, "--list-devices"], timeout=30) if self.has("--list-devices") else ""
+            _devices_cache[key] = parse_devices(out)
+        return _devices_cache[key]
+
+
+@dataclass
+class Device:
+    name: str          # ex.: "Vulkan0", "ROCm0"
+    backend: str       # "Vulkan", "ROCm", "CUDA", "SYCL"...
+    description: str   # ex.: "AMD Radeon RX 6600 (RADV NAVI23)"
+    total_mib: int = 0
+    free_mib: int = 0
+
+    @property
+    def label(self) -> str:
+        return f"{self.name} — {self.description}" if self.description else self.name
+
+
+_devices_cache: Dict[str, List[Device]] = {}
+GPU_BACKENDS = ("Vulkan", "ROCm", "CUDA", "SYCL", "Metal", "MUSA", "CANN")
+
+
+def parse_devices(out: str) -> List[Device]:
+    devices = []
+    for line in out.splitlines():
+        m = re.match(r"\s*((ROCm|CUDA|Vulkan|SYCL|Metal|MUSA|CANN)\d+)\s*:\s*(.*)", line)
+        if m:
+            desc = re.sub(r"\s*\(\d+ MiB.*$", "", m.group(3)).strip()
+            mem = re.search(r"\((\d+) MiB,\s*(\d+) MiB free\)", m.group(3))
+            devices.append(Device(m.group(1), m.group(2), desc,
+                                  int(mem.group(1)) if mem else 0,
+                                  int(mem.group(2)) if mem else 0))
+    return devices
+
+
+def _signature(path: str) -> str:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return ""
+    return f"{path}:{int(st.st_mtime)}:{st.st_size}"
+
+
+_owner_cache: Dict[str, str] = {}
+
+
+def package_owner(path: str) -> str:
+    """Pacote dono do arquivo (pacman -Qo ou dpkg -S); vazio se não souber."""
+    if path in _owner_cache:
+        return _owner_cache[path]
+    owner = ""
+    real = os.path.realpath(path)
+    if shutil.which("pacman"):
+        m = re.search(r"is owned by (\S+) (\S+)", _run(["pacman", "-Qo", real], timeout=10))
+        owner = f"{m.group(1)} {m.group(2)}" if m else ""
+    elif shutil.which("dpkg"):
+        out = _run(["dpkg", "-S", real], timeout=10)
+        owner = out.split(":", 1)[0].strip() if ":" in out and "no path found" not in out else ""
+    _owner_cache[path] = owner
+    return owner
+
+
+_LIB_BACKENDS = {"hip": "ROCm", "cuda": "CUDA", "vulkan": "Vulkan", "sycl": "SYCL",
+                 "musa": "MUSA", "opencl": "OpenCL"}
+
+
+def backend_libraries(binary: Optional[ServerBinary] = None) -> List[Tuple[str, str, str]]:
+    """[(backend, caminho, pacote)] das bibliotecas de GPU do ggml no sistema.
+
+    Um llama.cpp com backends dinâmicos carrega TODAS as que encontrar: uma
+    libggml-hip.so que sobrou de outro pacote faz o ROCm entrar junto com o
+    Vulkan (a mesma GPU aparece duas vezes, como ROCm0 e Vulkan0)."""
+    dirs = ["/usr/lib", "/usr/lib64", "/usr/local/lib", "/usr/lib/x86_64-linux-gnu"]
+    if binary:
+        here = os.path.dirname(os.path.realpath(binary.path))
+        dirs = [here, os.path.join(here, "..", "lib")] + dirs
+    seen, out = set(), []
+    for d in dirs:
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for name in sorted(names):
+            m = re.match(r"libggml-(\w+)\.so", name)
+            if not m or m.group(1) not in _LIB_BACKENDS:
+                continue
+            real = os.path.realpath(os.path.join(d, name))
+            if real in seen:
+                continue
+            seen.add(real)
+            out.append((_LIB_BACKENDS[m.group(1)], real, package_owner(real)))
+    return out
+
+
+def hip_targets(path: str, limit: int = 1 << 30) -> List[str]:
+    """Arquiteturas (gfx…) para as quais uma libggml-hip.so tem kernels."""
+    found, tail = set(), b""
+    try:
+        with open(path, "rb") as fh:
+            read = 0
+            while read < limit:
+                chunk = fh.read(8 << 20)
+                if not chunk:
+                    break
+                read += len(chunk)
+                for m in re.finditer(rb"amdgcn-amd-amdhsa-[\w-]*?(gfx[0-9a-f]{3,4})", tail + chunk):
+                    found.add(m.group(1).decode())
+                tail = chunk[-64:]
+    except OSError:
+        pass
+    return sorted(found)
 
 
 _SERVER_CANDIDATES = (
@@ -614,8 +738,13 @@ _binary_cache: Dict[str, Optional[ServerBinary]] = {}
 
 def find_llama_server(custom: str = "", refresh: bool = False) -> Optional[ServerBinary]:
     key = custom or ""
-    if not refresh and key in _binary_cache:
-        return _binary_cache[key]
+    cached = _binary_cache.get(key)
+    # O cache vale enquanto o arquivo for o mesmo (o usuário pode trocar o
+    # pacote do llama.cpp com o app aberto).
+    if not refresh and key in _binary_cache and (
+            cached is None or _signature(cached.path) == cached.signature):
+        if cached is not None or not shutil.which("llama-server"):
+            return cached
     candidates = [custom] if custom else []
     if not custom:
         found = shutil.which("llama-server")
@@ -627,7 +756,7 @@ def find_llama_server(custom: str = "", refresh: bool = False) -> Optional[Serve
             ver = _run([path, "--version"], timeout=10)
             m = re.search(r"version:\s*(\S+(?:\s*\([0-9a-f]+\))?)", ver)
             result = ServerBinary(path, m.group(1) if m else "",
-                                  _run([path, "--help"], timeout=10))
+                                  _run([path, "--help"], timeout=10), _signature(path))
             break
     _binary_cache[key] = result
     return result
@@ -775,13 +904,34 @@ def _gpu_failure_message(log: str, hw: Optional[Hardware] = None) -> str:
     return text
 
 
-def classify_error(log: str, hw: Optional[Hardware] = None) -> Tuple[str, str]:
+def _leftover_backend_note(log: str, binary: Optional[ServerBinary]) -> str:
+    """Explica quando o backend que falhou veio de uma biblioteca de outro pacote."""
+    if binary is None:
+        return ""
+    failed = ("ROCm" if re.search(r"ROCm|hip", log) else "CUDA" if "CUDA" in log else "")
+    if not failed:
+        return ""
+    own = binary.owner.split(" ")[0]
+    for backend, path, owner in backend_libraries(binary):
+        if backend == failed and owner and own and owner.split(" ")[0] != own:
+            targets = hip_targets(path) if backend == "ROCm" else []
+            extra = f" (kernels só para {', '.join(targets)})" if targets else ""
+            return (f" O {failed} vem de {path}{extra}, que pertence a outro pacote "
+                    f"({owner}) e não ao llama-server em uso ({binary.owner}): o "
+                    f"llama.cpp carrega essa biblioteca junto. Para tirá-la: "
+                    f"sudo pacman -R {owner.split(' ')[0]}" if shutil.which("pacman")
+                    else f" O {failed} vem de {path}{extra}, do pacote {owner}.")
+    return ""
+
+
+def classify_error(log: str, hw: Optional[Hardware] = None,
+                   binary: Optional["ServerBinary"] = None) -> Tuple[str, str]:
     """(tipo, mensagem) a partir do registro do llama-server."""
     for kind, (pattern, message) in zip(_KINDS[:2], _FRIENDLY_ERRORS[:2]):
         if re.search(pattern, log, re.I):
             return kind, message
     if _GPU_FAILURE.search(log):
-        return "gpu", _gpu_failure_message(log, hw)
+        return "gpu", _gpu_failure_message(log, hw) + _leftover_backend_note(log, binary)
     for kind, (pattern, message) in zip(_KINDS[2:], _FRIENDLY_ERRORS[2:]):
         if re.search(pattern, log, re.I):
             return kind, message
@@ -831,7 +981,13 @@ class LocalServer:
                 if plan.cpu_only and not binary.has("--device"):
                     # llama.cpp antigo, sem --device: esconde as GPUs do processo.
                     env = dict(os.environ, CUDA_VISIBLE_DEVICES="-1", HIP_VISIBLE_DEVICES="-1")
-                self.proc = subprocess.Popen(self.command, stdin=subprocess.DEVNULL,
+                # Saída num arquivo fica num buffer até o processo terminar: com
+                # stdbuf cada linha é gravada na hora, e o app consegue ler o que
+                # o llama.cpp carregou (dispositivo, camadas) com o servidor rodando.
+                run = self.command
+                if shutil.which("stdbuf"):
+                    run = ["stdbuf", "-oL", "-eL"] + self.command
+                self.proc = subprocess.Popen(run, stdin=subprocess.DEVNULL,
                                              stdout=log, stderr=subprocess.STDOUT,
                                              start_new_session=True, env=env)
             except OSError as exc:
@@ -848,7 +1004,8 @@ class LocalServer:
     def wait_ready(self, timeout: float = 900,
                    is_cancelled: Optional[Callable[[], bool]] = None,
                    on_status: Optional[Callable[[str], None]] = None,
-                   hw: Optional[Hardware] = None) -> None:
+                   hw: Optional[Hardware] = None,
+                   binary: Optional[ServerBinary] = None) -> None:
         """Espera o modelo carregar (17 GB num HD lento podem levar minutos)."""
         start = time.monotonic()
         last = ""
@@ -857,7 +1014,7 @@ class LocalServer:
                 raise Cancelled()
             if not self.running:
                 full = self.log_tail(400)
-                kind, message = classify_error(full, hw)
+                kind, message = classify_error(full, hw, binary)
                 self.last_error_log = self.log_tail(80)
                 raise LocalStartError(message + f"\nRegistro: {LOG_FILE}", kind,
                                       self.last_error_log)
@@ -896,6 +1053,179 @@ class LocalServer:
         except OSError:
             return ""
         return "\n".join(text.splitlines()[-lines:])
+
+
+@dataclass
+class LoadSummary:
+    """Onde o modelo foi parar: pelo registro do llama-server e pelo kernel.
+
+    O registro diz dispositivo, camadas e buffers; o kernel (/proc/PID/fdinfo,
+    ou nvidia-smi) diz quanta VRAM o processo usa de fato. Com qualquer um dos
+    dois dá para confirmar a GPU; sem nenhum, o resumo diz que não sabe (nunca
+    afirma "só CPU" sem prova)."""
+    devices: List[str] = field(default_factory=list)   # ex.: ["Vulkan0 (AMD Radeon RX 6600 …)"]
+    layers_gpu: int = -1
+    layers_total: int = -1
+    gpu_mib: float = 0.0        # modelo + cache KV + cálculo nas GPUs (registro)
+    cpu_model_mib: float = 0.0  # pesos do modelo na RAM (registro)
+    log_found: bool = False     # o registro já tem as linhas de carga
+    measured_mib: Optional[float] = None   # VRAM do processo medida no kernel
+    driver: str = ""            # amdgpu, i915, xe, nvidia…
+    cpu_only: bool = False      # o app pediu só CPU (--device none)
+    device_hint: str = ""       # dispositivo pedido (--device), se houver
+
+    @property
+    def on_gpu(self) -> Optional[bool]:
+        """True/False quando dá para saber; None quando não dá."""
+        if self.measured_mib is not None and self.measured_mib >= 64:
+            return True
+        if self.log_found:
+            return self.gpu_mib > 0 or self.layers_gpu > 0
+        if self.cpu_only:
+            return False
+        if self.measured_mib is not None:
+            return False
+        return None
+
+    def _device(self, full: bool) -> str:
+        if self.devices:
+            return ", ".join(d if full else d.split(" ")[0] for d in self.devices)
+        return self.device_hint or "GPU"
+
+    def _render(self, full: bool) -> str:
+        state = self.on_gpu
+        if state is None:
+            return ("não deu para confirmar o dispositivo (sem informação no registro "
+                    "do llama.cpp nem no kernel)")
+        if not state:
+            return "só CPU (nenhuma camada na GPU)" if full else "só CPU"
+        parts = [self._device(full)]
+        if self.layers_total > 0:
+            parts.append(f"{self.layers_gpu}/{self.layers_total} camadas na GPU")
+        if self.measured_mib:
+            how = f" (medido no kernel{', ' + self.driver if self.driver and full else ''})"
+            parts.append(f"{human_size(self.measured_mib * 1024 ** 2)} de VRAM"
+                         + (how if full else ""))
+        elif self.gpu_mib:
+            parts.append(f"{human_size(self.gpu_mib * 1024 ** 2)} de VRAM")
+        if self.cpu_model_mib > 512:
+            parts.append(f"{human_size(self.cpu_model_mib * 1024 ** 2)} na RAM")
+        return " · ".join(parts)
+
+    @property
+    def short(self) -> str:
+        """Ex.: 'Vulkan0 · 36/36 camadas na GPU · 3,7 GB de VRAM'."""
+        return self._render(False)
+
+    @property
+    def text(self) -> str:
+        """Linha completa, com o nome da placa (para o terminal)."""
+        return self._render(True)
+
+
+_FDINFO_MEM = re.compile(
+    r"^drm-(memory|resident|total)-(vram\d*|local\d*)\s*:\s*(\d+)\s*(KiB|MiB|GiB)?", re.M)
+
+
+def process_vram(pid: int) -> Tuple[Optional[float], str]:
+    """(MiB de VRAM usados pelo processo, driver) — ou (None, "") se não der.
+
+    AMD/Intel: /proc/PID/fdinfo dos arquivos /dev/dri (padrão DRM do kernel;
+    a memória do Vulkan e do ROCm aparece aí). NVIDIA: nvidia-smi."""
+    texts = []
+    try:
+        names = os.listdir(f"/proc/{pid}/fdinfo")
+    except OSError:
+        names = []
+    for name in names:
+        try:
+            texts.append(Path(f"/proc/{pid}/fdinfo/{name}").read_text(errors="replace"))
+        except OSError:
+            continue
+    mib, driver = parse_fdinfo(texts)
+    if mib is not None:
+        return mib, driver
+    if shutil.which("nvidia-smi"):
+        out = _run(["nvidia-smi", "--query-compute-apps=pid,used_memory",
+                    "--format=csv,noheader,nounits"], timeout=8)
+        if "failed" in out.lower() or "not found" in out.lower():
+            return None, ""
+        for line in out.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) == 2 and parts[0] == str(pid) and parts[1].isdigit():
+                return float(parts[1]), "nvidia"
+        return 0.0, "nvidia"
+    return None, ""
+
+
+def parse_fdinfo(texts: List[str]) -> Tuple[Optional[float], str]:
+    """Soma a VRAM dos clientes DRM (um por drm-client-id) nos fdinfo dados."""
+    clients: Dict[str, float] = {}
+    driver = ""
+    for i, text in enumerate(texts):
+        if "drm-driver:" not in text:
+            continue
+        drv = re.search(r"^drm-driver:\s*(\S+)", text, re.M)
+        cid = re.search(r"^drm-client-id:\s*(\d+)", text, re.M)
+        values: Dict[str, float] = {}
+        for kind, _region, num, unit in _FDINFO_MEM.findall(text):
+            mib = int(num) * {"KiB": 1 / 1024, "MiB": 1, "GiB": 1024}.get(unit or "KiB", 1 / 1024)
+            values[kind] = values.get(kind, 0) + mib
+        if not values:
+            continue
+        mib = values.get("resident", values.get("memory", values.get("total", 0)))
+        key = cid.group(1) if cid else str(i)
+        clients[key] = max(clients.get(key, 0), mib)   # vários fds do mesmo cliente
+        driver = driver or (drv.group(1) if drv else "")
+    if clients:
+        return sum(clients.values()), driver
+    return None, ""
+
+
+def load_summary(log: Optional[str] = None, pid: Optional[int] = None,
+                 plan: Optional["LaunchPlan"] = None) -> LoadSummary:
+    """Lê do registro do llama-server os dispositivos, camadas e memória, e
+    mede no kernel a VRAM do processo (pid; padrão: o servidor do app).
+
+    Linhas do llama.cpp usadas (com ou sem o prefixo de tempo):
+      … using device Vulkan0 (AMD Radeon RX 6600 (RADV NAVI23)) … - 7800 MiB free
+      load_tensors: offloaded 36/36 layers to GPU
+      load_tensors:      Vulkan0 model buffer size =  2898.12 MiB
+      llama_kv_cache:    Vulkan0 KV buffer size =    96.00 MiB
+      llama_context:     Vulkan0 compute buffer size =  512.00 MiB"""
+    if log is None:
+        try:
+            with open(LOG_FILE, encoding="utf-8", errors="replace") as fh:
+                log = "".join(line for _i, line in zip(range(4000), fh))
+        except OSError:
+            log = ""
+    plan = plan if plan is not None else SERVER.plan
+    s = LoadSummary(cpu_only=bool(plan and plan.cpu_only),
+                    device_hint=(plan.device if plan else "") or "")
+    for m in re.finditer(r"using device (\S+) \((.+?)\)(?: \(| -|$)", log, re.M):
+        dev = f"{m.group(1)} ({m.group(2)})"
+        if dev not in s.devices:
+            s.devices.append(dev)
+    m = re.search(r"offloaded (\d+)/(\d+) layers to GPU", log)
+    if m:
+        s.layers_gpu, s.layers_total = int(m.group(1)), int(m.group(2))
+        s.log_found = True
+    for m in re.finditer(r"(\S+) (?:model|KV|compute) buffer size\s*=\s*([\d.]+) MiB", log):
+        s.log_found = True
+        name, mib = m.group(1), float(m.group(2))
+        if name.upper().startswith("CPU"):
+            if " model buffer" in m.group(0):
+                s.cpu_model_mib += mib
+        elif re.match(r"(Vulkan|ROCm|CUDA|SYCL|Metal|MUSA)\d", name):
+            s.gpu_mib += mib
+    if not s.devices and s.gpu_mib:   # llama.cpp sem a linha "using device"
+        names = re.findall(r"((?:Vulkan|ROCm|CUDA|SYCL|Metal)\d+) model buffer", log)
+        s.devices = sorted(set(names))
+    if pid is None and SERVER.running:
+        pid = SERVER.proc.pid
+    if pid:
+        s.measured_mib, s.driver = process_vram(pid)
+    return s
 
 
 def _clear_pid_file(pid: Optional[int] = None) -> None:
@@ -983,15 +1313,52 @@ def current_alias(config) -> str:
 
 
 def plan_from_config(config, hw: Optional[Hardware] = None,
-                     cpu_only: Optional[bool] = None) -> LaunchPlan:
+                     cpu_only: Optional[bool] = None,
+                     device: Optional[str] = None) -> LaunchPlan:
     hw = hw or detect_hardware()
     alias, path, model = selected_model(config, hw)
     ctx = int(config.get("local_ctx") or 0)
     if cpu_only is None:
         cpu_only = bool(config.get("local_cpu_only"))
+    if device is None:
+        device = (config.get("local_device") or "").strip()
     if model:
-        return plan_for_preset(hw, model, ctx, cpu_only)
-    return make_plan(hw, path, alias=alias, ctx=ctx, cpu_only=cpu_only)
+        plan = plan_for_preset(hw, model, ctx, cpu_only)
+    else:
+        plan = make_plan(hw, path, alias=alias, ctx=ctx, cpu_only=cpu_only)
+    plan.device = "" if cpu_only else device
+    return plan
+
+
+def hardware_for_device(hw: Hardware, binary: Optional[ServerBinary],
+                        device: str = "") -> Hardware:
+    """Hardware para o plano, com a GPU que o llama.cpp vai usar.
+
+    Com um dispositivo escolhido (ex.: Vulkan0), vale a memória que o próprio
+    llama.cpp informa para ele. Sem escolha, se o app não achou GPU sozinho
+    (NVIDIA sem nvidia-smi, Intel Arc...), usa a primeira GPU do llama.cpp.
+    Sem isto o plano daria -ngl 0 e o modelo iria para a CPU sem aviso."""
+    if binary is None:
+        return hw
+    devs = [d for d in binary.devices() if d.backend in GPU_BACKENDS and d.total_mib]
+    dev = next((d for d in devs if d.name == device), None) if device else None
+    if dev is None and not hw.gpus and devs:
+        dev = devs[0]
+    if dev is None:
+        return hw
+    gpu = Gpu(dev.description, dev.backend.lower(), dev.total_mib * 1024 ** 2,
+              dev.free_mib * 1024 ** 2 if dev.free_mib else None)
+    return replace(hw, gpus=[gpu])
+
+
+def _failed_backend(log: str) -> str:
+    if re.search(r"ROCm|hip", log):
+        return "ROCm"
+    if "CUDA" in log:
+        return "CUDA"
+    if re.search(r"vulkan|vk::", log, re.I):
+        return "Vulkan"
+    return ""
 
 
 def ensure_server(config, is_cancelled: Optional[Callable[[], bool]] = None,
@@ -1040,40 +1407,83 @@ def ensure_server(config, is_cancelled: Optional[Callable[[], bool]] = None,
         raise ApiError(f"O modelo {alias} ainda não foi baixado: use Preferências → "
                        "IA local → Baixar, ou br-translator --cli --ia-local-baixar.")
     SERVER.notice = ("", "")
-    plan = plan_from_config(config, hw)
     if on_status:
         on_status(f"Iniciando a IA local ({alias})…")
+
+    # Escolhas automáticas (só CPU / dispositivo) valem para o llama.cpp com que
+    # foram feitas: trocou o pacote, a GPU é testada de novo.
+    changed = config.get("local_auto_sig") and config.get("local_auto_sig") != binary.signature
+    if changed:
+        _log("llama.cpp mudou desde a última escolha automática: testando a GPU de novo")
+        if config.get("local_cpu_only"):
+            config["local_cpu_only"] = False
+        config["local_device"] = ""
+        config["local_auto_sig"] = ""
+        config.save()
+    device = (config.get("local_device") or "").strip()
+    if device and binary.has("--list-devices") and device not in {d.name for d in binary.devices()}:
+        device = ""   # o dispositivo escolhido não existe mais neste llama.cpp
+    plan = plan_from_config(config, hardware_for_device(hw, binary, device), device=device)
 
     def launch(p: LaunchPlan) -> None:
         threads = hw.cpu_cores if p.cpu_moe or not p.gpu_layers else min(hw.cpu_cores, 4)
         SERVER.start(binary, p, port, threads, config.get("local_extra_args", ""))
-        SERVER.wait_ready(is_cancelled=is_cancelled, on_status=on_status, hw=hw)
+        SERVER.wait_ready(is_cancelled=is_cancelled, on_status=on_status, hw=hw,
+                          binary=binary)
+
+    def remember(**values) -> None:
+        config.update(values, local_auto_sig=binary.signature)
+        config.save()
 
     try:
         launch(plan)
+        if changed:
+            SERVER.notice = ("O llama.cpp mudou: a IA local voltou a usar a GPU", "")
+        return alias
     except LocalStartError as exc:
         if exc.kind != "gpu" or plan.cpu_only:
             raise
-        # A GPU não funciona com este llama.cpp: tenta de novo só com a CPU,
-        # para a tradução sair, e guarda a escolha (evita repetir a falha a
-        # cada abertura). O usuário desliga depois de corrigir o llama.cpp.
         gpu_message = str(exc).split("\nRegistro:")[0]
         gpu_log = exc.details
+
+    # 1) Outro backend de GPU no mesmo llama.cpp (ex.: o ROCm quebrou, mas há
+    #    Vulkan0 para a mesma placa): usa só ele.
+    failed = _failed_backend(gpu_log)
+    others = [d for d in binary.devices() if d.backend in GPU_BACKENDS and d.backend != failed]
+    if others and not plan.device:
+        dev = others[0]
         if on_status:
-            on_status("A GPU falhou; iniciando a IA local só com a CPU…")
+            on_status(f"O {failed or 'backend da GPU'} falhou; tentando {dev.label}…")
         try:
-            launch(plan_from_config(config, hw, cpu_only=True))
-        except LocalStartError as exc2:
-            raise LocalStartError(f"{gpu_message}\nTambém não iniciou só com a CPU: "
-                                  f"{exc2}", "gpu", gpu_log) from None
-        config["local_cpu_only"] = True
-        config.save()
-        SERVER.notice = (
-            "A GPU falhou com o llama.cpp; usando só a CPU (mais lenta)",
-            f"{gpu_message}\n\nPara a tradução funcionar, a IA local passou a usar só a "
-            "CPU. Depois de corrigir o llama.cpp, desligue “Usar só a CPU” em "
-            "Preferências → IA local → Avançado."
-            f"\n\n--- registro da tentativa com GPU ---\n{gpu_log}")
+            launch(plan_from_config(config, hardware_for_device(hw, binary, dev.name),
+                                    cpu_only=False, device=dev.name))
+        except LocalStartError as exc:
+            if exc.kind != "gpu":
+                raise
+        else:
+            remember(local_device=dev.name, local_cpu_only=False)
+            SERVER.notice = (
+                f"O {failed or 'backend'} falhou; a IA local está usando {dev.name}",
+                f"{gpu_message}\n\nO app passou a usar só {dev.label} (--device "
+                f"{dev.name}). Dá para mudar em Preferências → IA local → Avançado → "
+                f"Dispositivo.\n\n--- registro da tentativa anterior ---\n{gpu_log}")
+            return alias
+
+    # 2) Nenhuma GPU funcionou: só a CPU, para a tradução sair.
+    if on_status:
+        on_status("A GPU falhou; iniciando a IA local só com a CPU…")
+    try:
+        launch(plan_from_config(config, hw, cpu_only=True))
+    except LocalStartError as exc2:
+        raise LocalStartError(f"{gpu_message}\nTambém não iniciou só com a CPU: "
+                              f"{exc2}", "gpu", gpu_log) from None
+    remember(local_cpu_only=True, local_device="")
+    SERVER.notice = (
+        "A GPU falhou com o llama.cpp; usando só a CPU (mais lenta)",
+        f"{gpu_message}\n\nPara a tradução funcionar, a IA local passou a usar só a "
+        "CPU. Quando o llama.cpp for trocado ou atualizado, o app testa a GPU de novo "
+        "sozinho; também dá para escolher o dispositivo em Preferências → IA local → "
+        f"Avançado.\n\n--- registro da tentativa com GPU ---\n{gpu_log}")
     return alias
 
 
@@ -1181,24 +1591,44 @@ def diagnose(config) -> str:
     lines.append(f"RAM: {human_size(hw.ram_total)} ({human_size(hw.ram_available)} disponíveis)")
     lines.append(f"CPU: {hw.cpu_cores} núcleos / {hw.cpu_threads} threads")
     if hw.amd_targets:
-        lines.append("Arquitetura AMD (ROCm): " + ", ".join(hw.amd_targets))
+        lines.append("Arquitetura da GPU AMD: " + ", ".join(hw.amd_targets))
     for g in hw.gpus:
         if g.arch:
             lines.append(f"{g.name}: compute capability {g.arch} (CUDA)")
     if config.get("local_cpu_only"):
-        lines.append("GPU desligada para a IA local (“Usar só a CPU” nas Preferências)")
+        lines.append("Dispositivo: só CPU (Preferências → IA local → Avançado)")
+    elif config.get("local_device"):
+        lines.append(f"Dispositivo: {config.get('local_device')} (Preferências → IA local → Avançado)")
 
     lines += ["", "== Programas =="]
     binary = find_llama_server(config.get("local_server_path", ""), refresh=True)
     if binary:
         moe = "sim" if binary.has("--n-cpu-moe") else "não (usa -ot)"
         lines.append(f"llama-server: {binary.display} · --n-cpu-moe: {moe}")
+        if binary.owner:
+            lines.append(f"  pacote: {binary.owner}")
+        libs = backend_libraries(binary)
+        own = binary.owner.split(" ")[0]
+        for backend, path, owner in libs:
+            targets = hip_targets(path) if backend == "ROCm" else []
+            tgt = f" · kernels: {', '.join(targets)}" if targets else ""
+            mine = [t.split()[0] for t in hw.amd_targets]
+            if targets and mine and not set(mine) & set(targets):
+                tgt += f"  ⚠ sem kernels para a sua GPU ({', '.join(mine)}): o ROCm vai falhar"
+            alien = owner and own and owner.split(" ")[0] != own
+            warn = "  ⚠ de outro pacote: será carregada junto" if alien else ""
+            lines.append(f"  backend {backend}: {path}"
+                         + (f" ({owner})" if owner else "") + tgt + warn)
         if binary.has("--list-devices"):
-            out = _run([binary.path, "--list-devices"], timeout=30)
-            devices = [ln.strip() for ln in out.splitlines()
-                       if re.match(r"\s*(ROCm|CUDA|Vulkan|SYCL|Metal|BLAS|CPU)\d*\s*:", ln)]
-            lines.append("  dispositivos do llama.cpp: " + ("; ".join(devices) if devices else
-                         "nenhuma GPU (" + (out.strip().splitlines() or ["?"])[-1][:160] + ")"))
+            _devices_cache.pop(binary.signature or binary.path, None)
+            devs = binary.devices()
+            lines.append("  dispositivos do llama.cpp: " +
+                         ("; ".join(d.label for d in devs) if devs else "nenhuma GPU"))
+            gpu_names = [d.description.split("(")[0].strip() for d in devs]
+            dup = {n for n in gpu_names if n and gpu_names.count(n) > 1}
+            if dup:
+                lines.append("  ⚠ a mesma GPU aparece em mais de um backend ("
+                             + ", ".join(sorted(dup)) + "): escolha um em Avançado → Dispositivo")
     else:
         text, cmd = llama_install_help()
         lines.append(f"llama-server: não encontrado. {text}\n  {cmd}")
@@ -1221,7 +1651,8 @@ def diagnose(config) -> str:
         for note in plan.notes:
             lines.append(f"  • {note}")
 
-    plan = plan_from_config(config, hw)
+    plan = plan_from_config(config, hardware_for_device(
+        hw, binary, (config.get("local_device") or "").strip()))
     lines += ["", "== Comando que o app usará =="]
     if plan.cpu_only:
         lines.append("(só CPU: “Usar só a CPU” está ligado)")

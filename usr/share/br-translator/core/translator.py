@@ -245,6 +245,8 @@ DEFAULTS: dict = {
     "local_extra_args": "",           # argumentos extras do llama-server
     "local_keep_running": False,      # deixar o servidor rodando ao fechar o app
     "local_cpu_only": False,          # GPU desligada (ligado sozinho se a GPU falhar)
+    "local_device": "",               # dispositivo do llama.cpp (ex.: "Vulkan0"); vazio = auto
+    "local_auto_sig": "",             # llama.cpp com que a escolha automática foi feita
     "local_timeout": 300,             # a IA local pode demorar mais que a nuvem
     "source_lang": AUTO,
     "target_lang": "pt-BR",
@@ -795,7 +797,8 @@ def chat_completion(provider_id: str, api_key: str, model: str, messages: list[d
                     base_url: Optional[str] = None,
                     on_delta: Optional[Callable[[str], None]] = None,
                     is_cancelled: Optional[Callable[[], bool]] = None,
-                    extra: Optional[dict] = None) -> str:
+                    extra: Optional[dict] = None,
+                    on_timings: Optional[Callable[[dict], None]] = None) -> str:
     """Envia a conversa e devolve o texto completo; chama on_delta a cada pedaço.
     extra: campos adicionais do pedido (ex.: os da IA local)."""
     provider = PROVIDERS[provider_id]
@@ -840,6 +843,8 @@ def chat_completion(provider_id: str, api_key: str, model: str, messages: list[d
                     obj = json.loads(data)
                 except ValueError:
                     continue
+                if on_timings and isinstance(obj.get("timings"), dict):
+                    on_timings(obj["timings"])   # llama-server: velocidade da geração
                 emit(_delta_from_chunk(obj, provider))
         else:
             body = resp.read().decode("utf-8", "replace")
@@ -849,6 +854,8 @@ def chat_completion(provider_id: str, api_key: str, model: str, messages: list[d
                 obj = json.loads(body)
             except ValueError:
                 raise ApiError(f"Resposta inválida do {provider.name}: {body[:200]}") from None
+            if on_timings and isinstance(obj.get("timings"), dict):
+                on_timings(obj["timings"])
             emit(_delta_from_chunk(obj, provider))
     if cancelled():
         raise Cancelled()
@@ -888,6 +895,14 @@ class TranslationResult:
     provider: str
     model: str
     elapsed: float
+    timings: Optional[dict] = None   # llama-server: tokens e tokens/s
+
+    @property
+    def speed(self) -> str:
+        """Ex.: '48 tokens/s' (só para a IA local com llama.cpp)."""
+        t = self.timings or {}
+        tps = t.get("predicted_per_second")
+        return f"{tps:.0f} tokens/s" if isinstance(tps, (int, float)) and tps > 0 else ""
 
 
 def translate(req: TranslationRequest, config: Config,
@@ -907,6 +922,7 @@ def translate(req: TranslationRequest, config: Config,
             on_text(out, parser)
 
     temperature = effective_temperature(config, provider_id, model)
+    timings: dict = {}
     extra = None
     if PROVIDERS[provider_id].local:
         from .local_llm import request_extras
@@ -919,6 +935,7 @@ def translate(req: TranslationRequest, config: Config,
         stream=config.get("stream", True) if stream is None else stream,
         base_url=config.base_url(provider_id),
         on_delta=on_delta, is_cancelled=is_cancelled, extra=extra,
+        on_timings=timings.update if extra is not None else None,
     )
     tail = parser.flush()
     if tail and on_text:
@@ -937,7 +954,7 @@ def translate(req: TranslationRequest, config: Config,
     return TranslationResult(
         text=clean_output(parser.text), detected=parser.detected,
         target_used=target_used, provider=provider_id, model=model,
-        elapsed=time.monotonic() - started,
+        elapsed=time.monotonic() - started, timings=timings or None,
     )
 
 
@@ -1166,6 +1183,8 @@ def cli_main(argv: Optional[list[str]] = None) -> int:
             from . import local_llm
             local_llm.ensure_server(
                 config, on_status=lambda msg: print(msg, file=sys.stderr, flush=True))
+            if local_llm.SERVER.running:
+                print(f"IA local: {local_llm.load_summary().text}", file=sys.stderr)
             if local_llm.SERVER.notice[0]:
                 print(f"Aviso: {local_llm.SERVER.notice[0]}\n{local_llm.SERVER.notice[1]}",
                       file=sys.stderr)
@@ -1186,8 +1205,9 @@ def cli_main(argv: Optional[list[str]] = None) -> int:
         print(result.text)
     if args.verbose:
         det = lang_name(result.detected) if result.detected else "—"
+        speed = f" · {result.speed}" if result.speed else ""
         print(f"[{PROVIDERS[result.provider].name} · {result.model} · origem: {det} · "
-              f"destino: {lang_name(result.target_used)} · {result.elapsed:.1f}s]",
+              f"destino: {lang_name(result.target_used)} · {result.elapsed:.1f}s{speed}]",
               file=sys.stderr)
     if config.get("history_enabled", True):
         History(limit=int(config.get("history_limit", 200))).add(

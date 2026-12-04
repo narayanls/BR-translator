@@ -642,11 +642,25 @@ class TranslatorWindow(Adw.ApplicationWindow):
             parts.append(core.lang_name(req.source))
         arrow = " → ".join(parts + [core.lang_name(result.target_used)])
         status = f"{arrow} · {result.elapsed:.1f}s"
+        if result.speed:
+            status += f" · {result.speed}"
         if result.target_used != req.target:
             status = f"Texto já estava em {core.lang_name(req.target)}: {status}"
         self.status_label.set_text(status)
-        self.status_label.set_tooltip_text(
-            f"{status}\n{core.PROVIDERS[result.provider].name} · {result.model}")
+        where = f"{core.PROVIDERS[result.provider].name} · {result.model}"
+        if core.PROVIDERS[result.provider].local:
+            from core import local_llm
+            if local_llm.SERVER.running:   # mede de novo (VRAM do processo agora)
+                self.local.summary = local_llm.load_summary()
+        summary = getattr(self.local, "summary", None)
+        if core.PROVIDERS[result.provider].local and summary is not None:
+            where += f"\n{summary.text}"
+        self.status_label.set_tooltip_text(f"{status}\n{where}")
+        if core.PROVIDERS[result.provider].local and result.timings:
+            t = result.timings
+            print(f"[{core.APP_NAME}] IA local: {t.get('predicted_n', '?')} tokens gerados "
+                  f"em {result.elapsed:.1f}s ({result.speed})"
+                  + (f" · {summary.short}" if summary is not None else ""), flush=True)
 
         if self.config.get("history_enabled", True):
             self.history.add(provider=result.provider, model=result.model, source=req.source,

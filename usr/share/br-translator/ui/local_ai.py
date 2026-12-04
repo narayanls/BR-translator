@@ -30,7 +30,8 @@ from .utils import new_alert, open_uri, present_alert  # noqa: E402
 
 # Preferências que mudam o processo do llama-server (exigem reiniciá-lo).
 RESTART_KEYS = {"local_backend", "local_preset", "local_model_file", "local_server_path",
-                "local_ctx", "local_extra_args", "local_port", "local_cpu_only"}
+                "local_ctx", "local_extra_args", "local_port", "local_cpu_only",
+                "local_device"}
 
 STATE_LABELS = {
     "stopped": "parado",
@@ -49,6 +50,7 @@ class LocalAIController:
         self.state = "stopped"
         self.message = ""
         self.alias = ""
+        self.summary = None      # local_llm.LoadSummary do servidor em uso
         self._job = 0
         self._waiters = []       # [(on_ready, on_error)]
         self._listeners = []     # funções chamadas a cada mudança de estado
@@ -128,14 +130,25 @@ class LocalAIController:
         if job != self._job:
             return GLib.SOURCE_REMOVE
         self.alias = alias
-        cpu = " (só CPU)" if local_llm.SERVER.plan and local_llm.SERVER.plan.cpu_only else ""
-        self._set_state("ready", f"Pronto: {alias}{cpu}")
+        if local_llm.SERVER.running:
+            # Confirma pelo registro do llama.cpp onde o modelo foi parar.
+            self.summary = local_llm.load_summary()
+            print(f"[{core.APP_NAME}] IA local pronta: {alias} · {self.summary.text}",
+                  flush=True)
+            self._set_state("ready", f"Pronto: {alias} · {self.summary.short}")
+        else:   # servidor próprio ou deixado rodando antes: sem registro nosso
+            self.summary = None
+            self._set_state("ready", f"Pronto: {alias}")
         notice, details = local_llm.SERVER.notice
         if notice:
             local_llm.SERVER.notice = ("", "")
-            body, _sep, log = details.partition("\n\n--- registro")
-            self.win.toast(notice, timeout=0, on_click=("Detalhes", lambda: show_text_dialog(
-                self.win, "A GPU falhou com o llama.cpp", body, "--- registro" + log)))
+            if not details:
+                self.win.toast(notice, timeout=6)
+            else:
+                body, _sep, log = details.partition("\n\n--- registro")
+                self.win.toast(notice, timeout=0, on_click=("Detalhes", lambda: show_text_dialog(
+                    self.win, "IA local: troca de dispositivo", body,
+                    ("--- registro" + log) if log else body)))
         waiters, self._waiters = self._waiters, []
         for on_ready, _on_error in waiters:
             if on_ready:
@@ -592,12 +605,13 @@ class LocalPreferencesGroup:
         extra.set_text(self.cfg.get("local_extra_args", ""))
         extra.connect("changed", lambda r: p._set("local_extra_args", r.get_text().strip()))
         adv.add_row(extra)
-        cpu = Adw.SwitchRow(title="Usar só a CPU (sem GPU)",
-                            subtitle="Liga sozinho se a GPU falhar com o llama.cpp instalado; "
-                                     "desligue depois de corrigir")
-        cpu.set_active(bool(self.cfg.get("local_cpu_only")))
-        cpu.connect("notify::active", lambda r, _p: p._set("local_cpu_only", r.get_active()))
-        adv.add_row(cpu)
+        self.device_row = Adw.ComboRow(title="Dispositivo",
+                                       subtitle="Procurando as GPUs que o llama.cpp enxerga…")
+        self._device_ids = []
+        self._device_lock = False
+        self._fill_devices([])
+        self.device_row.connect("notify::selected", self._on_device)
+        adv.add_row(self.device_row)
         keep = Adw.SwitchRow(title="Manter o servidor rodando ao fechar o app",
                              subtitle="Abre mais rápido da próxima vez, mas segura a RAM e a VRAM")
         keep.set_active(bool(self.cfg.get("local_keep_running")))
@@ -606,6 +620,62 @@ class LocalPreferencesGroup:
 
         self._check_binary(self.cfg.get("local_server_path", ""))
         self._update_file_row()
+
+    # -- dispositivo (GPU/CPU) ---------------------------------------------------
+    def _current_device(self):
+        if self.prefs._value("local_cpu_only"):
+            return "none"
+        return (self.prefs._value("local_device") or "").strip()
+
+    def _fill_devices(self, devices):
+        """Automático, Só CPU e as GPUs que o llama.cpp listou (--list-devices)."""
+        current = self._current_device()
+        ids = ["", "none"] + [d.name for d in devices]
+        labels = ["Automático", "Só CPU (sem GPU)"] + [d.label for d in devices]
+        if current not in ids:   # escolhido antes, mas não listado agora
+            ids.append(current)
+            labels.append(f"{current} (não encontrado)")
+        self._device_ids = ids
+        self._device_lock = True
+        try:
+            self.device_row.set_model(Gtk.StringList.new(labels))
+            self.device_row.set_selected(ids.index(current))
+        finally:
+            self._device_lock = False
+
+    def _on_device(self, row, _pspec):
+        if self._device_lock:
+            return
+        idx = row.get_selected()
+        if not 0 <= idx < len(self._device_ids):
+            return
+        dev = self._device_ids[idx]
+        self.prefs._set("local_cpu_only", dev == "none")
+        self.prefs._set("local_device", "" if dev in ("", "none") else dev)
+        # Escolha manual: o app não troca sozinho depois.
+        self.prefs._set("local_auto_sig", "")
+
+    def _load_devices(self, binary):
+        def work():
+            devices = binary.devices() if binary else []
+            GLib.idle_add(show, devices)
+
+        def show(devices):
+            self._fill_devices(devices)
+            if not binary:
+                self.device_row.set_subtitle("llama-server não encontrado")
+            elif not devices:
+                self.device_row.set_subtitle("O llama.cpp não encontrou GPU: roda só na CPU")
+            else:
+                names = [d.description.split("(")[0].strip() for d in devices]
+                dup = any(names.count(n) > 1 for n in names if n)
+                self.device_row.set_subtitle(
+                    "A mesma GPU aparece em dois backends: escolha um (Vulkan costuma ser o "
+                    "mais simples)" if dup else "Automático: o app troca de backend ou vai "
+                    "para a CPU sozinho se a GPU falhar")
+            return GLib.SOURCE_REMOVE
+
+        threading.Thread(target=work, daemon=True, name="llama-devices").start()
 
     def _model_list_factory(self):
         factory = Gtk.SignalListItemFactory()
@@ -731,6 +801,8 @@ class LocalPreferencesGroup:
 
         def work():
             info = local_llm.find_llama_server(path, refresh=True)
+            if info is not None:
+                _ = info.owner   # consulta o pacman aqui, fora da interface
             GLib.idle_add(show, info)
 
         def show(info):
@@ -740,7 +812,9 @@ class LocalPreferencesGroup:
                 self.bin_help.set_visible(True)
             else:
                 moe = "" if info.has("--n-cpu-moe") else " · sem --n-cpu-moe (antigo)"
-                self.bin_row.set_subtitle(info.display + moe)
+                owner = f" · {info.owner}" if info.owner else ""
+                self.bin_row.set_subtitle(info.display + owner + moe)
+            self._load_devices(info)
             return GLib.SOURCE_REMOVE
 
         threading.Thread(target=work, daemon=True, name="llama-check").start()
