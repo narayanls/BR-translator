@@ -174,7 +174,10 @@ Os números são estimativas: dependem da velocidade da RAM (DDR4/DDR5) e da CPU
 
 **Requisitos:**
 
-1. **llama.cpp recente** (com suporte ao Gemma 4). Arch: `llama.cpp-cuda`, `llama.cpp-hip` ou `llama.cpp-vulkan` (AUR). Demais: baixe o `…-bin-ubuntu-vulkan-x64.zip` das [releases do llama.cpp](https://github.com/ggml-org/llama.cpp/releases) e coloque o `llama-server` em `~/.local/bin`.
+1. **llama.cpp recente** (com suporte ao Gemma 4). Ao clicar em **Como instalar**, o app mostra o comando para a sua distribuição.
+   - **Arch e derivados:** `llama.cpp-vulkan` (qualquer GPU, o mais simples), `llama.cpp-cuda` (NVIDIA) ou `llama.cpp-hip` (AMD com ROCm), do AUR.
+   - **Debian testing/unstable:** `sudo apt install llama.cpp-tools libggml0-backend-vulkan`. Se o app avisar que a versão é antiga demais para o Gemma 4, use o binário oficial (abaixo).
+   - **Ubuntu, Debian estável e demais:** `sudo apt install libvulkan1 mesa-vulkan-drivers`, depois baixe o `…-bin-ubuntu-vulkan-x64.zip` das [releases do llama.cpp](https://github.com/ggml-org/llama.cpp/releases) e extraia a pasta inteira em `~/.local/share/llama.cpp`. O `llama-server` precisa das bibliotecas `.so` que vêm junto, e o app procura lá sozinho.
 2. **O modelo**: botão **Baixar** nas Preferências (17 GB, vai para `~/.local/share/br-translator/models`; o download continua de onde parou) ou `br-translator --cli --ia-local-baixar`.
 
 **Para confirmar que a GPU está sendo usada:** rodando pelo terminal, o app escreve ao iniciar a IA local uma linha como `[BR-translator] IA local pronta: gemma-4-e2b · Vulkan0 (AMD Radeon RX 6600 (RADV NAVI23)) · 36/36 camadas na GPU · 3,7 GB de VRAM`, lida do registro do llama.cpp e conferida no kernel (VRAM usada pelo processo, via `/proc/<pid>/fdinfo` em AMD/Intel ou `nvidia-smi`). A cada tradução, a barra abaixo do texto mostra a velocidade (ex.: `· 60 tokens/s`), e passar o mouse sobre ela mostra o dispositivo. No modo terminal, use `-v`.

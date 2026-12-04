@@ -728,10 +728,17 @@ def hip_targets(path: str, limit: int = 1 << 30) -> List[str]:
     return sorted(found)
 
 
+RELEASE_DIR = "~/.local/share/llama.cpp"   # onde extrair o zip oficial do llama.cpp
+
 _SERVER_CANDIDATES = (
     "~/.local/bin/llama-server", "/usr/local/bin/llama-server", "/usr/bin/llama-server",
+    # zip oficial das releases (traz build/bin/llama-server + as bibliotecas .so)
+    f"{RELEASE_DIR}/build/bin/llama-server", f"{RELEASE_DIR}/llama-server",
+    f"{RELEASE_DIR}/bin/llama-server",
     "/opt/llama.cpp/llama-server", "/opt/llama.cpp/bin/llama-server",
+    "/opt/llama.cpp/build/bin/llama-server",
     "/usr/lib/llama.cpp/llama-server", "~/llama.cpp/build/bin/llama-server",
+    "~/llama.cpp/llama-server",
 )
 _binary_cache: Dict[str, Optional[ServerBinary]] = {}
 
@@ -771,16 +778,32 @@ def llama_install_help() -> Tuple[str, str]:
         distro = m.group(1) if m else ""
     except OSError:
         pass
+    release = ("Baixe nas releases do llama.cpp "
+               "(https://github.com/ggml-org/llama.cpp/releases/latest) o arquivo "
+               "“…-bin-ubuntu-vulkan-x64.zip” (funciona em NVIDIA, AMD e Intel) e "
+               f"extraia a pasta inteira em {RELEASE_DIR} — o llama-server precisa das "
+               "bibliotecas .so que vêm junto, e o app procura lá sozinho.")
     if "arch" in distro:
         cmd = "yay -S llama.cpp-vulkan"
-        text = ("Instale o llama.cpp pelo AUR. Pacotes: llama.cpp-cuda (NVIDIA), "
-                "llama.cpp-hip (AMD com ROCm) ou llama.cpp-vulkan (qualquer GPU).")
+        text = ("Instale o llama.cpp pelo AUR. Pacotes: llama.cpp-vulkan (qualquer GPU, "
+                "o mais simples), llama.cpp-cuda (NVIDIA) ou llama.cpp-hip (AMD com ROCm).")
+    elif shutil.which("apt-cache"):
+        policy = _run(["apt-cache", "policy", "llama.cpp-tools"], timeout=10)
+        m = re.search(r"Candidate:\s*(\S+)", policy)
+        if m and m.group(1) != "(none)":
+            # Debian testing/unstable: llama-server no llama.cpp-tools, Vulkan à parte.
+            cmd = "sudo apt install llama.cpp-tools libggml0-backend-vulkan"
+            text = (f"Instale o llama.cpp dos repositórios (versão {m.group(1)}). Se o "
+                    "app avisar que ele é antigo demais para o Gemma 4, use o binário "
+                    "oficial: " + release)
+        else:
+            # Ubuntu e Debian estável: binário oficial, que precisa do Vulkan.
+            cmd = "sudo apt install libvulkan1 mesa-vulkan-drivers"
+            text = (release + " Antes, instale o carregador e o driver Vulkan com o "
+                    "comando abaixo (NVIDIA: o driver proprietário já traz o Vulkan).")
     else:
         cmd = "https://github.com/ggml-org/llama.cpp/releases/latest"
-        text = ("Baixe na página de releases do llama.cpp o arquivo "
-                "“…-bin-ubuntu-vulkan-x64.zip” (funciona em NVIDIA, AMD e Intel), "
-                "extraia e copie o llama-server para ~/.local/bin, ou informe o "
-                "caminho nas Preferências. O Gemma 4 exige um llama.cpp recente.")
+        text = release + " O Gemma 4 exige um llama.cpp recente."
     return text, cmd
 
 
