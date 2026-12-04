@@ -283,7 +283,7 @@ SECRET_KEYS = tuple(f"{pid}_api_key" for pid in PROVIDERS)
 # nunca escolheu outro modelo: passa a seguir o recomendado automaticamente.
 LEGACY_DEFAULT_MODELS = {
     "maritaca": ("sabia-4",),
-    "openrouter": ("~deepseek/deepseek-flash-latest",),
+    "openrouter": ("~google/gemini-flash-latest", "~deepseek/deepseek-flash-latest"),
 }
 
 
