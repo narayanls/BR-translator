@@ -30,7 +30,7 @@ from gi.repository import Adw, GLib, Gtk  # noqa: E402
 import core  # noqa: E402
 from core import secret_store, tts, updater  # noqa: E402
 
-from . import compositor  # noqa: E402
+from . import compositor, debug  # noqa: E402
 from .local_ai import LocalPreferencesGroup  # noqa: E402
 from .model_updates import format_refreshed  # noqa: E402
 from .speech import show_install_help  # noqa: E402
@@ -309,7 +309,7 @@ class PreferencesDialog(_Base):
             row.set_subtitle_lines(0)  # sem cortar o texto explicativo
         fix_btn = Gtk.Button(label="Corrigir", valign=Gtk.Align.CENTER,
                              tooltip_text="Adiciona a regra draw-border-with-background "
-                                          "false ao config.kdl do Niri (com backup)")
+                                          "false à configuração do Niri (com backup)")
         fix_btn.add_css_class("suggested-action")
         copy_btn = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER,
                               tooltip_text="Copiar a regra para colar na configuração do Niri")
@@ -319,18 +319,24 @@ class PreferencesDialog(_Base):
 
         def refresh():
             state = compositor.niri_rule_state()
+            debug.log(f"Preferências: regra do Niri = {state} ({compositor.niri_config_path()})")
             if state == compositor.APPLIED:
                 row.set_subtitle("Regra ativa: o fundo mostra o papel de parede")
                 fix_btn.set_visible(False)
             else:
                 row.set_subtitle("O Niri desenha o focus ring atrás da janela, por isso o "
-                                 "fundo fica cinza. “Corrigir” adiciona uma regra ao "
-                                 "config.kdl.")
+                                 "fundo fica cinza. “Corrigir” adiciona uma regra à "
+                                 "configuração do Niri.")
                 fix_btn.set_visible(state == compositor.MISSING)
+                if state == compositor.MISSING:
+                    target = compositor.niri_rule_target()[0]
+                    fix_btn.set_tooltip_text(
+                        "Adiciona a regra draw-border-with-background false em "
+                        f"{target.name} (com backup e validação do Niri)")
 
         def on_copy(_b):
             self.get_clipboard().set(compositor.NIRI_RULE)
-            self.win.toast("Regra copiada: cole no fim do config.kdl do Niri")
+            self.win.toast(f"Regra copiada: cole em {compositor.niri_rule_target()[0].name}")
 
         def on_fix(_b):
             fix_btn.set_sensitive(False)

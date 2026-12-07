@@ -29,7 +29,7 @@ _REQUIRED = [
     "core/secret_store.py", "core/updater.py", "core/local_llm.py",
     "ui/__init__.py", "ui/window.py", "ui/preferences.py", "ui/updates.py",
     "ui/model_updates.py", "ui/model_selector.py", "ui/utils.py", "ui/local_ai.py",
-    "ui/compositor.py",
+    "ui/compositor.py", "ui/debug.py",
 ]
 _missing = [f for f in _REQUIRED if not os.path.isfile(os.path.join(APP_DIR, f))]
 if _missing:
@@ -49,6 +49,10 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] in ("--version", "-V"):
         print(f"{core.APP_NAME} {core.VERSION}")
         sys.exit(0)
+    # --debug (ou BR_TRANSLATOR_DEBUG=1): relatório de transparência no
+    # terminal (ui/debug.py). Ligado antes do GTK para valer desde o início.
+    if "--debug" in sys.argv[1:]:
+        os.environ["BR_TRANSLATOR_DEBUG"] = "1"
 
 try:
     import gi
@@ -66,7 +70,7 @@ except (ImportError, ValueError) as _exc:
 
 from core import updater  # noqa: E402
 from ui import TranslatorWindow  # noqa: E402
-from ui import compositor  # noqa: E402
+from ui import compositor, debug  # noqa: E402
 from ui.utils import OPACITY_MAX, load_css, normalize_opacity  # noqa: E402
 
 # Ícones do próprio app: em /usr/share/icons depois de instalado, ou ../icons ao
@@ -88,6 +92,8 @@ class BRTranslatorApp(Adw.Application):
                              "Idioma de origem (auto, en, pt-BR…)", "IDIOMA")
         self.add_main_option("target", 0, opt, GLib.OptionArg.STRING,
                              "Idioma de destino (pt-BR, en, es…)", "IDIOMA")
+        self.add_main_option("debug", 0, opt, GLib.OptionArg.NONE,
+                             "Mostra no terminal o diagnóstico da transparência", None)
 
     def do_startup(self):
         Adw.Application.do_startup(self)
@@ -113,23 +119,34 @@ class BRTranslatorApp(Adw.Application):
                      else "desativada (Menu → IA local…)")
             print(f"[{core.APP_NAME}] {core.VERSION} · {APP_DIR} · IA local: {local}",
                   flush=True)
+            debug.report_environment(self.config)
             try:
                 win = TranslatorWindow(self)
             except Exception:  # noqa: BLE001
                 self._fatal_startup_error()
                 return
             self._warn_niri_transparency(win)
+            debug.watch_window(win)
         win.present()
 
     def _warn_niri_transparency(self, win):
         """No Niri, sem a regra draw-border-with-background false, o fundo
         translúcido aparece cinza (ver ui/compositor.py). Avisa uma vez."""
-        if normalize_opacity(self.config.get("window_opacity")) >= OPACITY_MAX:
+        percent = normalize_opacity(self.config.get("window_opacity"))
+        if percent >= OPACITY_MAX and not debug.enabled():
             return
         try:
-            if not compositor.needs_niri_fix():
-                return
-        except Exception:  # noqa: BLE001 — aviso opcional, nunca impede a abertura
+            niri = compositor.is_niri()
+            state = compositor.niri_rule_state() if niri else "-"
+        except Exception as exc:  # noqa: BLE001 — aviso opcional, nunca impede a abertura
+            print(f"[{core.APP_NAME}] transparência: erro ao verificar o compositor: {exc}",
+                  flush=True)
+            return
+        # Uma linha sempre que há transparência: ajuda a relatar problemas.
+        hint = "" if debug.enabled() else " (detalhes: br-translator --debug)"
+        print(f"[{core.APP_NAME}] transparência: {percent}% · Niri: "
+              f"{'sim, regra ' + state if niri else 'não'}{hint}", flush=True)
+        if percent >= OPACITY_MAX or not niri or state == compositor.APPLIED:
             return
         win.toast("No Niri o fundo translúcido fica cinza sem um ajuste",
                   timeout=10, on_click=("Corrigir", win.show_preferences))
@@ -198,7 +215,12 @@ def main() -> int:
     except GLib.Error:
         remote = False
     status = app.run(sys.argv)
-    if remote and sys.stderr.isatty():
+    if remote and debug.enabled():
+        sys.stderr.write(
+            f"[{core.APP_NAME} debug] Outra instância já estava aberta, então ESTA cópia "
+            f"({APP_DIR}) não abriu janela e o diagnóstico não roda.\n"
+            "Feche todas e tente de novo: pkill -f br-translator/main.py\n")
+    elif remote and sys.stderr.isatty():
         # Só repassou o pedido para uma instância que já estava aberta.
         sys.stderr.write(
             f"{core.APP_NAME} já estava aberto: o pedido foi enviado para a janela existente.\n"

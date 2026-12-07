@@ -71,6 +71,15 @@ window.br-window banner { background-color: @window_bg_color; }
 """
 
 _opacity_provider = None
+_current_opacity = OPACITY_MAX
+
+# O ~/.config/gtk-4.0/gtk.css (onde temas como o do Noctalia gravam as cores)
+# entra com prioridade USER (800). No GTK a prioridade do provedor vence a
+# especificidade do seletor: um simples `window { background-color: … }` lá
+# anularia a transparência carregada com prioridade APPLICATION (600). Por
+# isso o CSS de opacidade fica logo acima de USER. Ele só existe quando o
+# usuário escolhe menos de 100%, então não atrapalha o tema no uso normal.
+OPACITY_PRIORITY = Gtk.STYLE_PROVIDER_PRIORITY_USER + 1
 
 
 def _load_css_string(provider: Gtk.CssProvider, css: str) -> None:
@@ -92,15 +101,34 @@ def normalize_opacity(value) -> int:
 def apply_window_opacity(percent) -> None:
     """Aplica (ou remove, em 100%) a transparência do fundo da janela.
     Pode ser chamada várias vezes: usada também na pré-visualização."""
-    global _opacity_provider
-    if _opacity_provider is None:
+    global _opacity_provider, _current_opacity
+    from . import debug
+
+    first = _opacity_provider is None
+    if first:
         _opacity_provider = Gtk.CssProvider()
+        if debug.enabled():
+            _opacity_provider.connect(
+                "parsing-error", lambda _p, _s, err: debug.log(f"Erro no CSS de opacidade: "
+                                                                f"{err.message}"))
         Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(), _opacity_provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            Gdk.Display.get_default(), _opacity_provider, OPACITY_PRIORITY)
     percent = normalize_opacity(percent)
+    changed = first or percent != _current_opacity
+    _current_opacity = percent
     css = "" if percent >= OPACITY_MAX else OPACITY_CSS % {"alpha": percent / 100}
     _load_css_string(_opacity_provider, css)
+    if changed:
+        debug.log(f"Opacidade aplicada: {percent}% (prioridade CSS {OPACITY_PRIORITY})"
+                  + ("" if css else " — CSS de transparência removido"))
+        if css:
+            debug.log("Primeira regra: " + css.strip().splitlines()[0])
+        debug.schedule_render_check()
+
+
+def current_opacity() -> int:
+    """Opacidade em vigor na janela (inclui a pré-visualização das Preferências)."""
+    return _current_opacity
 
 
 def load_css() -> None:
