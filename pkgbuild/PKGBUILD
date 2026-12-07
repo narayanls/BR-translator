@@ -39,7 +39,7 @@ _br_version() {
 _br_here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
 _br_ver="$(_br_version "${_br_here}/../usr/share/br-translator/core/translator.py")"
 # Sem espaços nesta linha: o makepkg a reescreve com a versão da pkgver().
-pkgver=${_br_ver:-0}
+pkgver=1.2.0
 # Suba o pkgrel só para corrigir o empacotamento sem mudar o app; volte a 1
 # quando o VERSION mudar.
 pkgrel=1
