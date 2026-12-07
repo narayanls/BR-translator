@@ -29,6 +29,7 @@ _REQUIRED = [
     "core/secret_store.py", "core/updater.py", "core/local_llm.py",
     "ui/__init__.py", "ui/window.py", "ui/preferences.py", "ui/updates.py",
     "ui/model_updates.py", "ui/model_selector.py", "ui/utils.py", "ui/local_ai.py",
+    "ui/compositor.py",
 ]
 _missing = [f for f in _REQUIRED if not os.path.isfile(os.path.join(APP_DIR, f))]
 if _missing:
@@ -65,7 +66,8 @@ except (ImportError, ValueError) as _exc:
 
 from core import updater  # noqa: E402
 from ui import TranslatorWindow  # noqa: E402
-from ui.utils import load_css  # noqa: E402
+from ui import compositor  # noqa: E402
+from ui.utils import OPACITY_MAX, load_css, normalize_opacity  # noqa: E402
 
 # Ícones do próprio app: em /usr/share/icons depois de instalado, ou ../icons ao
 # rodar direto do repositório (usr/share/br-translator -> usr/share/icons).
@@ -116,7 +118,21 @@ class BRTranslatorApp(Adw.Application):
             except Exception:  # noqa: BLE001
                 self._fatal_startup_error()
                 return
+            self._warn_niri_transparency(win)
         win.present()
+
+    def _warn_niri_transparency(self, win):
+        """No Niri, sem a regra draw-border-with-background false, o fundo
+        translúcido aparece cinza (ver ui/compositor.py). Avisa uma vez."""
+        if normalize_opacity(self.config.get("window_opacity")) >= OPACITY_MAX:
+            return
+        try:
+            if not compositor.needs_niri_fix():
+                return
+        except Exception:  # noqa: BLE001 — aviso opcional, nunca impede a abertura
+            return
+        win.toast("No Niri o fundo translúcido fica cinza sem um ajuste",
+                  timeout=10, on_click=("Corrigir", win.show_preferences))
 
     def _fatal_startup_error(self):
         """A janela não pôde ser criada: mostra o erro e encerra.

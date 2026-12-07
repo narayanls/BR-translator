@@ -30,6 +30,7 @@ from gi.repository import Adw, GLib, Gtk  # noqa: E402
 import core  # noqa: E402
 from core import secret_store, tts, updater  # noqa: E402
 
+from . import compositor  # noqa: E402
 from .local_ai import LocalPreferencesGroup  # noqa: E402
 from .model_updates import format_refreshed  # noqa: E402
 from .speech import show_install_help  # noqa: E402
@@ -272,7 +273,7 @@ class PreferencesDialog(_Base):
         group = Adw.PreferencesGroup(
             title="Aparência",
             description="A transparência depende do compositor do sistema "
-                        "(Wayland, KWin, Mutter e outros).")
+                        "(Wayland, KWin, Mutter, Niri e outros).")
         row = Adw.ActionRow(title="Opacidade do fundo",
                             subtitle="Só o fundo da janela; balões de texto e menus "
                                      "continuam sólidos")
@@ -296,7 +297,60 @@ class PreferencesDialog(_Base):
         scale.connect("value-changed", on_change)
         row.add_suffix(scale)
         group.add(row)
+        if compositor.is_niri():
+            group.add(self._niri_row())
         return group
+
+    def _niri_row(self):
+        """No Niri o fundo translúcido mostra o retângulo do focus ring (cinza)
+        em vez do papel de parede, até existir a regra de janela certa."""
+        row = Adw.ActionRow(title="Transparência no Niri")
+        if hasattr(row, "set_subtitle_lines"):
+            row.set_subtitle_lines(0)  # sem cortar o texto explicativo
+        fix_btn = Gtk.Button(label="Corrigir", valign=Gtk.Align.CENTER,
+                             tooltip_text="Adiciona a regra draw-border-with-background "
+                                          "false ao config.kdl do Niri (com backup)")
+        fix_btn.add_css_class("suggested-action")
+        copy_btn = Gtk.Button(icon_name="edit-copy-symbolic", valign=Gtk.Align.CENTER,
+                              tooltip_text="Copiar a regra para colar na configuração do Niri")
+        copy_btn.add_css_class("flat")
+        row.add_suffix(fix_btn)
+        row.add_suffix(copy_btn)
+
+        def refresh():
+            state = compositor.niri_rule_state()
+            if state == compositor.APPLIED:
+                row.set_subtitle("Regra ativa: o fundo mostra o papel de parede")
+                fix_btn.set_visible(False)
+            else:
+                row.set_subtitle("O Niri desenha o focus ring atrás da janela, por isso o "
+                                 "fundo fica cinza. “Corrigir” adiciona uma regra ao "
+                                 "config.kdl.")
+                fix_btn.set_visible(state == compositor.MISSING)
+
+        def on_copy(_b):
+            self.get_clipboard().set(compositor.NIRI_RULE)
+            self.win.toast("Regra copiada: cole no fim do config.kdl do Niri")
+
+        def on_fix(_b):
+            fix_btn.set_sensitive(False)
+
+            def work():
+                ok, msg = compositor.apply_niri_rule()
+                GLib.idle_add(done, ok, msg)
+
+            def done(ok, msg):
+                fix_btn.set_sensitive(True)
+                refresh()
+                self.win.toast(msg, timeout=6 if ok else 10)
+                return GLib.SOURCE_REMOVE
+
+            threading.Thread(target=work, daemon=True, name="niri-fix").start()
+
+        copy_btn.connect("clicked", on_copy)
+        fix_btn.connect("clicked", on_fix)
+        refresh()
+        return row
 
     def _speech_group(self):
         group = Adw.PreferencesGroup(
