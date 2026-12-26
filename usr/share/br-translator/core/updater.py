@@ -32,9 +32,10 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.request
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:  # tradução opcional: basta criar core/i18n.py com uma função _()
     from .i18n import _  # type: ignore
@@ -69,6 +70,9 @@ USER_AGENT = f"br-translator-update-checker/{VERSION} (+{REPO_URL})"
 
 # Nome do pacote, usado para extrair a versão do nome do asset.
 PKG_NAME = "br-translator"
+
+# Segundos para o terminal começar a rodar o script de instalação.
+TERMINAL_START_TIMEOUT = 30
 
 
 # ── Detecção de sistema ───────────────────────────────────────────────────────
@@ -318,25 +322,173 @@ def _install_argv(system: str, path: str) -> Optional[list]:
     return None
 
 
-def _find_terminal() -> Optional[Tuple[str, str]]:
-    """Retorna (comando, flag_de_exec) do primeiro terminal encontrado."""
-    terminals = [
-        ("konsole", "-e"),          # padrão do BigLinux (KDE)
-        ("gnome-terminal", "--"),
-        ("ptyxis", "--"),
-        ("kgx", "--"),
-        ("xfce4-terminal", "-x"),
-        ("mate-terminal", "-x"),
-        ("alacritty", "-e"),
-        ("kitty", "-e"),
-        ("tilix", "-e"),
-        ("xterm", "-e"),
-        ("terminator", "-x"),
-    ]
-    for cmd, flag in terminals:
-        if shutil.which(cmd):
-            return cmd, flag
+# ── Instalação pelo terminal ──────────────────────────────────────────────────
+
+# Terminais conhecidos, em ordem de preferência, e as opções que vêm antes do
+# comando a executar.
+TERMINALS: Dict[str, List[str]] = {
+    # O Zashterminal digita o comando no shell do usuário (bash, fish…). O "exec"
+    # troca esse shell pelo script, e a aba fecha quando ele termina.
+    "zashterminal": ["--new-window", "--no-close-after-execute", "-e", "exec"],
+    "xdg-terminal-exec": [],
+    "konsole": ["-e"],
+    "gnome-terminal": ["--"],
+    "ptyxis": ["--"],
+    "kgx": ["--"],
+    "xfce4-terminal": ["-x"],
+    "mate-terminal": ["-x"],
+    "alacritty": ["-e"],
+    "kitty": [],
+    "foot": [],
+    "ghostty": ["-e"],
+    "wezterm": ["start", "--"],
+    "tilix": ["-e"],
+    "terminator": ["-x"],
+    "xterm": ["-e"],
+}
+
+# Prefixo para rodar um comando fora da sandbox do Flatpak.
+HOST_PREFIX = ["flatpak-spawn", "--host"]
+
+# O resultado vem por arquivos, e não pelo código de saída do terminal: muitos
+# terminais usam uma instância única, e o comando que os abre retorna na hora.
+_TERMINAL_SCRIPT = r"""#!/usr/bin/env bash
+folder=__FOLDER__
+# Se a pasta sumiu, o app já desistiu deste terminal: não instala nada.
+echo "$$" > "$folder/pid" || exit 1
+reported=
+report() {
+    [ -n "$reported" ] && return
+    reported=1
+    echo "$1" > "$folder/exit.tmp" && mv "$folder/exit.tmp" "$folder/exit"
+}
+trap 'report 130' EXIT
+trap 'exit 130' HUP INT TERM
+printf '%s\n\n' __TITLE__
+__COMMAND__
+code=$?
+report "$code"
+if [ "$code" -ne 0 ]; then
+    echo
+    while read -r -t 0.1 -n 1024 _; do :; done  # descarta o que já foi digitado
+    read -r -p __PROMPT__ _
+fi
+"""
+
+
+def _installed_commands(names: List[str], host: bool) -> List[str]:
+    """Quais destes programas existem (no host, quando em Flatpak)."""
+    if not host:
+        return [name for name in names if shutil.which(name)]
+    check = 'for n; do command -v "$n" >/dev/null && echo "$n"; done; true'
+    try:
+        proc = subprocess.run(HOST_PREFIX + ["sh", "-c", check, "sh"] + names,
+                              capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return proc.stdout.splitlines()
+
+
+def _terminal_commands(host: bool = False) -> List[List[str]]:
+    """Terminais instalados, começando pelo da variável $TERMINAL."""
+    try:
+        preferred = shlex.split(os.environ.get("TERMINAL", ""))
+    except ValueError:
+        preferred = []
+    installed = _installed_commands(preferred[:1] + list(TERMINALS), host)
+    commands = []
+    if preferred and preferred[0] in installed:
+        commands.append(preferred + TERMINALS.get(os.path.basename(preferred[0]), ["-e"]))
+    for name, options in TERMINALS.items():
+        if name in installed and [name] + options not in commands:
+            commands.append([name] + options)
+    return commands
+
+
+def _run_in_terminal(command: List[str], base_dir: Optional[str] = None,
+                     host: bool = False) -> Optional[int]:
+    """Roda o comando num terminal e espera ele terminar.
+
+    Retorna o código de saída, ou None se nenhum terminal pôde ser aberto. Com
+    host=True (Flatpak) o terminal abre fora da sandbox; base_dir precisa ter o
+    mesmo caminho dos dois lados.
+    """
+    if base_dir is None:
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+        base_dir = runtime_dir if runtime_dir and os.path.isdir(runtime_dir) else None
+    prefix = HOST_PREFIX if host else []
+    for terminal in _terminal_commands(host):
+        # Pasta só do usuário (0700) e nova a cada tentativa: apagá-la impede que
+        # um terminal lento comece a instalar depois que o app já desistiu dele.
+        folder = tempfile.mkdtemp(prefix=f"{PKG_NAME}-", dir=base_dir)
+        try:
+            script = os.path.join(folder, "install.sh")
+            with open(script, "w", encoding="utf-8") as handle:
+                handle.write(
+                    _TERMINAL_SCRIPT
+                    .replace("__FOLDER__", shlex.quote(folder))
+                    .replace("__TITLE__", shlex.quote(
+                        _("Atualizando o {app}").format(app=APP_NAME)))
+                    .replace("__PROMPT__", shlex.quote(_("Pressione Enter para fechar…") + " "))
+                    .replace("__COMMAND__", " ".join(shlex.quote(a) for a in command))
+                )
+            logger.info("Abrindo o terminal: %s", " ".join(terminal))
+            try:
+                process = subprocess.Popen(prefix + terminal + ["bash", script],
+                                           stdin=subprocess.DEVNULL, start_new_session=True)
+            except OSError as exc:
+                logger.warning("%s não abriu: %s", terminal[0], exc)
+                continue
+            code = _wait_script(process, folder, host)
+            logger.info("%s terminou com o código %s", terminal[0], code)
+            if code is not None:
+                return code
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
     return None
+
+
+def _wait_script(process: subprocess.Popen, folder: str, host: bool) -> Optional[int]:
+    """Código de saída do script, ou None se o terminal não chegou a executá-lo."""
+    deadline = time.monotonic() + TERMINAL_START_TIMEOUT
+    while True:
+        opened = process.poll()
+        pid = _read_int(os.path.join(folder, "pid"))
+        alive = pid is not None and _is_alive(pid, host)
+        # Lido por último: se existe, vale mais que os outros sinais.
+        code = _read_int(os.path.join(folder, "exit"))
+        if code is not None:
+            return code
+        if pid is None:
+            if opened not in (None, 0) or time.monotonic() > deadline:
+                return None
+        elif not alive:
+            return 130  # o terminal foi fechado à força, sem registrar o resultado
+        time.sleep(2 if host else 0.3)  # no host, cada verificação abre um processo
+
+
+def _read_int(path: str) -> Optional[int]:
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return int(handle.read())
+    except (OSError, ValueError):
+        return None
+
+
+def _is_alive(pid: int, host: bool) -> bool:
+    if host:  # a sandbox não enxerga os processos do host
+        try:
+            return subprocess.run(HOST_PREFIX + ["kill", "-0", str(pid)],
+                                  capture_output=True, timeout=10).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
 
 
 # ── Instalação do bundle no Flatpak ───────────────────────────────────────────
@@ -462,62 +614,22 @@ def _looks_like_auth_failure(output: str) -> bool:
     ))
 
 
-def _host_terminal() -> Optional[Tuple[str, str]]:
-    """Como _find_terminal, mas procurando no HOST (fora da sandbox)."""
-    candidates = [
-        ("konsole", "-e"), ("gnome-terminal", "--"), ("ptyxis", "--"), ("kgx", "--"),
-        ("xfce4-terminal", "-x"), ("mate-terminal", "-x"),
-        ("tilix", "-e"), ("alacritty", "-e"), ("kitty", "-e"), ("xterm", "-e"),
-    ]
-    for cmd, flag in candidates:
-        try:
-            proc = subprocess.run(
-                ["flatpak-spawn", "--host", "which", cmd],
-                capture_output=True, timeout=5,
-            )
-        except Exception:  # pylint: disable=broad-except
-            return None
-        if proc.returncode == 0:
-            return cmd, flag
-    return None
-
-
 def _install_flatpak_bundle_in_terminal(
     path: str,
     scope: str,
     on_status: Optional[Callable[[str], None]] = None,
 ) -> Tuple[bool, str]:
-    term = _host_terminal()
-    if term is None:
-        return False, ""
-    cmd, flag = term
-    # A sentinela fica na mesma pasta do bundle (cache do app), que tem o
-    # mesmo caminho dentro e fora da sandbox.
-    sentinel = path + ".ok"
-    try:
-        os.remove(sentinel)
-    except OSError:
-        pass
-    inner = (
-        f"flatpak install {scope} -y --bundle {shlex.quote(path)}"
-        f" && touch {shlex.quote(sentinel)}; "
-        "echo; read -n1 -r -p "
-        + shlex.quote(_("Pressione qualquer tecla para fechar…"))
-    )
     if on_status:
         on_status(_("Instalando… digite sua senha no terminal que abriu."))
-    argv = ["flatpak-spawn", "--host", cmd, flag, "bash", "-c", inner]
-    if cmd == "gnome-terminal":
-        argv.insert(3, "--wait")  # senão o comando retorna na hora
-    try:
-        subprocess.run(argv)
-    except Exception as exc:  # pylint: disable=broad-except
-        return False, _("Falha ao abrir o terminal: {error}").format(error=exc)
-    if os.path.exists(sentinel):
-        try:
-            os.remove(sentinel)
-        except OSError:
-            pass
+    # O script fica na mesma pasta do bundle (cache do app), que tem o mesmo
+    # caminho dentro e fora da sandbox.
+    code = _run_in_terminal(
+        ["flatpak", "install", scope, "-y", "--bundle", path],
+        base_dir=os.path.dirname(path), host=True,
+    )
+    if code is None:
+        return False, ""
+    if code == 0:
         return True, ""
     return False, _("A instalação não foi concluída (verifique o terminal).")
 
@@ -549,7 +661,11 @@ def install_package(
             on_status(_("Instalando… confirme a senha de administrador na janela do sistema."))
         logger.info("Instalando via pkexec: %s", " ".join(argv))
         try:
-            proc = subprocess.run(["pkexec"] + argv, capture_output=True, text=True)
+            # Sem agente gráfico, o pkexec tentaria pedir a senha em /dev/tty:
+            # falha se o app foi aberto pelo menu e, se foi aberto por um
+            # terminal, fica esperando a senha onde o usuário não está olhando.
+            proc = subprocess.run(["pkexec", "--disable-internal-agent"] + argv,
+                                  capture_output=True, text=True)
         except Exception as exc:  # pylint: disable=broad-except
             return False, _("Falha ao iniciar o instalador: {error}").format(error=exc)
 
@@ -557,54 +673,30 @@ def install_package(
             return True, ""
         if proc.returncode == 126:
             return False, _("Autenticação cancelada pelo usuário.")
+        logger.warning("pkexec saiu com %s: %s", proc.returncode, (proc.stderr or "").strip())
+        if proc.returncode == 127 and "Not authorized" in (proc.stderr or ""):
+            return False, _("A autorização não foi concedida.")
         if proc.returncode != 127:
-            # 127 = pkexec não conseguiu autorizar/executar → tenta terminal.
-            # Qualquer outro código é erro real do pacman/apt.
+            # 127 = pkexec sem condições de pedir a senha (sem agente polkit,
+            # sem D-Bus…) → tenta terminal. Outro código é erro do pacman/apt.
             detail = (proc.stderr or proc.stdout or "").strip()
             detail = detail.splitlines()[-1] if detail else ""
             return False, detail or _("Instalador retornou código {code}.").format(
                 code=proc.returncode)
 
-    # 2) Fallback: abre um terminal e roda com sudo, usando um arquivo
-    #    sentinela para detectar sucesso (o código de saída do terminal não
-    #    reflete o do comando interno).
-    term = _find_terminal()
-    if term is None:
-        manual = "sudo " + " ".join(shlex.quote(a) for a in argv)
-        return False, (
-            _("Não foi possível instalar automaticamente (sem pkexec nem "
-              "terminal). Instale manualmente com:") + "\n" + manual
-        )
-
-    cmd, flag = term
-    sentinel = os.path.join(tempfile.gettempdir(), f"{PKG_NAME}-install-{os.getpid()}.ok")
-    try:
-        if os.path.exists(sentinel):
-            os.remove(sentinel)
-    except OSError:
-        pass
-
-    inner = (
-        "sudo " + " ".join(shlex.quote(a) for a in argv)
-        + f" && touch {shlex.quote(sentinel)}; "
-        + "echo; read -n1 -r -p "
-        + shlex.quote(_("Instalação finalizada.") + " " + _("Pressione qualquer tecla para fechar…"))
-    )
+    # 2) Fallback: sudo num terminal (sem sudo, o próprio pkexec: no terminal
+    #    ele tem um /dev/tty para pedir a senha).
+    command = ["sudo" if shutil.which("sudo") else "pkexec"] + argv
     if on_status:
         on_status(_("Instalando… digite sua senha no terminal que abriu."))
-    argv_term = [cmd, flag, "bash", "-c", inner]
-    if cmd == "gnome-terminal":
-        argv_term.insert(1, "--wait")
-    try:
-        subprocess.run(argv_term)
-    except Exception as exc:  # pylint: disable=broad-except
-        return False, _("Falha ao abrir o terminal: {error}").format(error=exc)
-
-    if os.path.exists(sentinel):
-        try:
-            os.remove(sentinel)
-        except OSError:
-            pass
+    code = _run_in_terminal(command)
+    if code is None:
+        manual = "sudo " + " ".join(shlex.quote(a) for a in argv)
+        return False, (
+            _("O sistema não tem uma janela de senha (agente polkit) e nenhum "
+              "terminal pôde ser aberto. Instale manualmente com:") + "\n" + manual
+        )
+    if code == 0:
         return True, ""
     return False, _("A instalação não foi concluída (verifique o terminal).")
 
@@ -732,6 +824,7 @@ class UpdateChecker:
         dest = os.path.join(_download_dir(self._system), filename)
 
         def worker() -> None:
+            keep_package = False
             try:
                 if on_status:
                     on_status(_("Baixando {name}…").format(name=filename))
@@ -740,17 +833,21 @@ class UpdateChecker:
                 if success:
                     if on_done:
                         on_done(dest)
-                elif on_error:
-                    on_error(message)
+                else:
+                    # A mensagem traz um comando manual que usa o arquivo.
+                    keep_package = dest in message
+                    if on_error:
+                        on_error(message)
             except Exception as exc:  # pylint: disable=broad-except
                 if on_error:
                     on_error(str(exc))
             finally:
                 # Não deixa pacotes acumulando a cada atualização.
-                try:
-                    os.remove(dest)
-                except OSError:
-                    pass
+                if not keep_package:
+                    try:
+                        os.remove(dest)
+                    except OSError:
+                        pass
 
         threading.Thread(target=worker, daemon=True).start()
 
